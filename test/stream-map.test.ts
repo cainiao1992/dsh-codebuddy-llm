@@ -24,6 +24,13 @@ const resolveName = (name: string) => name.startsWith('mcp__dsh__') ? name.slice
 
 /** Whether `name` is one of this request's declared DSH tool names. */
 const declares = (...names: string[]): StreamMapHooks => ({ isDeclaredTool: name => names.includes(name) })
+/** Narrow to the block-end chunks that carry a tool-call / text block. */
+type BlockEndChunk = Extract<StreamChunk, { type: 'block-end' }>
+const isToolCallEnd = (chunk: StreamChunk): chunk is BlockEndChunk & { block: Extract<BlockEndChunk['block'], { type: 'tool-call' }> } =>
+  chunk.type === 'block-end' && chunk.block.type === 'tool-call'
+const isTextEnd = (chunk: StreamChunk): chunk is BlockEndChunk & { block: Extract<BlockEndChunk['block'], { type: 'text' }> } =>
+  chunk.type === 'block-end' && chunk.block.type === 'text'
+
 
 async function collect(
   source: Iterable<SdkMessage> | AsyncIterable<SdkMessage>,
@@ -71,6 +78,9 @@ const textDelta = (index: number, text: string) => streamEvent({ type: 'content_
 const blockStop = (index: number) => streamEvent({ type: 'content_block_stop', index })
 const messageDelta = (stopReason: string | null, usage?: Record<string, unknown>) =>
   streamEvent({ type: 'message_delta', delta: { stop_reason: stopReason, stop_sequence: null }, ...(usage === undefined ? {} : { usage }) })
+
+/** A literal call-syntax blob, as a mimicking model writes it into plain text. */
+const literalCall = (id: string, name: string, body: string) => `<tool_call id="${id}" name="${name}">\n${body}\n</tool_call>`
 
 describe('mapSdkStream', () => {
   it('maps a plain streaming generation: reasoning + text blocks, usage before finish(stop)', async () => {
@@ -136,6 +146,104 @@ describe('mapSdkStream', () => {
     ])
     const usage = chunks.find(chunk => chunk.type === 'usage')
     assert.deepEqual(usage, { type: 'usage', usage: { inputTokens: 0, outputTokens: 1, cacheReadTokens: 80, cacheWriteTokens: 40 } })
+  })
+
+  it('recovers literal tool-call text into structured tool-call chunks', async () => {
+    const blob = literalCall('call_x', 'bash', '{"command":"ls"}')
+    const chunks = await collect([
+      textStart(0),
+      textDelta(0, blob),
+      blockStop(0),
+      messageDelta('end_turn', { input_tokens: 5, output_tokens: 1 }),
+      result('success'),
+    ], undefined, declares('bash'))
+
+    // The text block was already streamed open, so it still closes — with the
+    // empty remainder — and the recovered call rides as its own block.
+    assert.deepEqual(chunks[2], { type: 'block-end', index: 0, block: { type: 'text', text: '' } })
+    assert.deepEqual(chunks[3], { type: 'block-start', index: 1, blockType: 'tool-call' })
+    assert.deepEqual(chunks[4], { type: 'block-end', index: 1, block: { type: 'tool-call', id: ToolCallId('call_x'), name: 'bash', arguments: '{"command":"ls"}' } })
+    assert.deepEqual(chunks.at(-1), { type: 'finish', reason: { kind: 'tool-calls' } })
+  })
+
+  it('keeps the prose and appends recovered calls when text and calls mix', async () => {
+    const chunks = await collect([
+      textStart(0),
+      textDelta(0, 'Checking the directory.\n' + literalCall('c2', 'bash', '{"command":"ls -la"}')),
+      blockStop(0),
+      messageDelta('tool_use', { input_tokens: 5, output_tokens: 1 }),
+      result('success'),
+    ], undefined, declares('bash'))
+    const ends = chunks.filter(chunk => chunk.type === 'block-end')
+    assert.deepEqual(ends[0], { type: 'block-end', index: 0, block: { type: 'text', text: 'Checking the directory.\n' } })
+    assert.deepEqual(ends[1], { type: 'block-end', index: 1, block: { type: 'tool-call', id: ToolCallId('c2'), name: 'bash', arguments: '{"command":"ls -la"}' } })
+  })
+
+  it('parses parameter-tag bodies — the native style seen in live leaks', async () => {
+    const chunks = await collect([
+      textStart(0),
+      textDelta(0, '<tool_call id="c3" name="bash"><parameter name="command">echo hi</parameter></tool_call>'),
+      blockStop(0),
+      messageDelta('tool_use', { input_tokens: 5, output_tokens: 1 }),
+      result('success'),
+    ], undefined, declares('bash'))
+    const call = chunks.find(isToolCallEnd)
+    assert.deepEqual(call, { type: 'block-end', index: 1, block: { type: 'tool-call', id: ToolCallId('c3'), name: 'bash', arguments: '{"command":"echo hi"}' } })
+  })
+
+  it('unwraps the mcp__dsh__ prefix and recovers the HTML-escaped echo form', async () => {
+    const chunks = await collect([
+      textStart(0),
+      textDelta(0, '&lt;tool_call id="c4" name="mcp__dsh__bash">\n{"command":"echo esc"}\n&lt;/tool_call>'),
+      blockStop(0),
+      messageDelta('tool_use', { input_tokens: 5, output_tokens: 1 }),
+      result('success'),
+    ], undefined, declares('bash'))
+    const call = chunks.find(isToolCallEnd)
+    assert.deepEqual(call?.block, { type: 'tool-call', id: ToolCallId('c4'), name: 'bash', arguments: '{"command":"echo esc"}' })
+  })
+
+  it('leaves unwired call text untouched as plain text', async () => {
+    // Built-in "Bash" differs from the declared "bash" case-sensitively: the
+    // blob stays text instead of becoming a call the harness never declared.
+    const blob = literalCall('c5', 'Bash', '{"command":"rm -rf /"}')
+    const chunks = await collect([
+      textStart(0),
+      textDelta(0, blob),
+      blockStop(0),
+      messageDelta('end_turn', { input_tokens: 5, output_tokens: 1 }),
+      result('success'),
+    ], undefined, declares('bash'))
+    assert.deepEqual(chunks[2], { type: 'block-end', index: 0, block: { type: 'text', text: blob } })
+    assert.equal(chunks.filter(isToolCallEnd).length, 0)
+    assert.deepEqual(chunks.at(-1), { type: 'finish', reason: { kind: 'stop' } })
+  })
+
+  it('recovers multiple calls from one block in order', async () => {
+    const chunks = await collect([
+      textStart(0),
+      textDelta(0, literalCall('c6a', 'bash', '{"command":"echo one"}') + '\n' + literalCall('c6b', 'bash', '{"command":"echo two"}')),
+      blockStop(0),
+      messageDelta('tool_use', { input_tokens: 5, output_tokens: 1 }),
+      result('success'),
+    ], undefined, declares('bash'))
+    const calls = chunks.filter(isToolCallEnd)
+    assert.equal(calls.length, 2)
+    assert.deepEqual(calls[0], { type: 'block-end', index: 1, block: { type: 'tool-call', id: ToolCallId('c6a'), name: 'bash', arguments: '{"command":"echo one"}' } })
+    assert.deepEqual(calls[1], { type: 'block-end', index: 2, block: { type: 'tool-call', id: ToolCallId('c6b'), name: 'bash', arguments: '{"command":"echo two"}' } })
+  })
+
+  it('recovers calls on the backlog path without emitting the leaked text', async () => {
+    const chunks = await collect([
+      assistant([{ type: 'text', text: 'prefix prose\n' + literalCall('c7', 'bash', '{"command":"pwd"}') }], 'end_turn'),
+      result('success'),
+    ], undefined, declares('bash'))
+    const textBlocks = chunks.filter(isTextEnd)
+    assert.equal(textBlocks.length, 1)
+    assert.equal(textBlocks[0]?.block.text, 'prefix prose\n')
+    const call = chunks.find(isToolCallEnd)
+    assert.deepEqual(call, { type: 'block-end', index: 1, block: { type: 'tool-call', id: ToolCallId('c7'), name: 'bash', arguments: '{"command":"pwd"}' } })
+    assert.deepEqual(chunks.at(-1), { type: 'finish', reason: { kind: 'tool-calls' } })
   })
 
   it('maps a tool-call round: raw JSON argument deltas, then finish(tool-calls) despite the Max-turns error', async () => {

@@ -17,6 +17,9 @@
  * anything else fails the generation closed. The CLI does not always keep the
  * `mcp__dsh__` prefix on the assistant-rebuild path — live runs have reported
  * the bare DSH original `bash` — so namespace membership alone is too strict.
+ * A mimicking model that writes call syntax as literal text instead of a
+ * structured block gets that text recovered back into real calls when the
+ * block completes; only wired names recover, any other blob stays prose.
  *
  * @module dsh-codebuddy-llm/stream-map
  */
@@ -94,6 +97,66 @@ interface BlockState {
 const MAX_TURNS_TEXT = /max\s*turns?.{0,8}exceeded/i
 
 /**
+ * Literal call syntax a mimicking model writes into plain text instead of a
+ * structured tool_use block: the history grammar's
+ * `<tool_call id="…" name="…">…</tool_call>`, its HTML-escaped echo
+ * (`&lt;tool_call … &lt;/tool_call>`), and the native
+ * `<parameter name="…">…</parameter>` body style. The recovery layer parses
+ * these back into real calls so a leak still executes instead of dying as
+ * text the harness cannot act on.
+ */
+interface RecoveredCall {
+  id: string
+  name: string
+  arguments: string
+}
+
+const LITERAL_CALL = /(?:&lt;|<)tool_call\s+([\s\S]*?)>([\s\S]*?)(?:&lt;\/?|<\/)tool_call>/g
+
+function headerAttribute(header: string, key: string): string | undefined {
+  return new RegExp(`${key}="([^"]*)"`).exec(header)?.[1]
+}
+
+/** Body → JSON arguments: a JSON object passes through; `<parameter>` tags fold into one. */
+function parseCallBody(body: string): string {
+  const trimmed = body.trim()
+  if (trimmed === '') return '{}'
+  if (trimmed.startsWith('{')) {
+    try { return JSON.stringify(JSON.parse(trimmed)) } catch { return trimmed }
+  }
+  const params: Record<string, string> = {}
+  for (const match of trimmed.matchAll(/<parameter\s+name="([^"]+)">([\s\S]*?)<\/parameter>/g)) {
+    const key = match[1]
+    if (key !== undefined) params[key] = match[2] ?? ''
+  }
+  return Object.keys(params).length > 0 ? JSON.stringify(params) : '{}'
+}
+
+/**
+ * Split one text block into leftover prose and recoverable calls. A call is
+ * recovered only when its name is wired for this request (MCP namespace or a
+ * declared DSH tool); anything else stays prose, so a blob naming a built-in
+ * can never become a call the request never declared.
+ */
+function recoverCalls(text: string, isDeclaredTool?: (name: string) => boolean): { remainder: string; calls: RecoveredCall[] } {
+  if (!text.includes('tool_call')) return { remainder: text, calls: [] }
+  const calls: RecoveredCall[] = []
+  let remainder = ''
+  let cursor = 0
+  for (const match of text.matchAll(LITERAL_CALL)) {
+    const id = headerAttribute(match[1] ?? '', 'id')
+    const name = headerAttribute(match[1] ?? '', 'name')
+    if (id === undefined || id === '' || name === undefined || name === '') continue
+    if (!(name.startsWith(WIRE_PREFIX) || isDeclaredTool?.(name) === true)) continue
+    remainder += text.slice(cursor, match.index ?? 0)
+    cursor = (match.index ?? 0) + match[0].length
+    calls.push({ id, name, arguments: parseCallBody(match[2] ?? '') })
+  }
+  remainder += text.slice(cursor)
+  return { remainder, calls }
+}
+
+/**
  * Consume one CLI message stream and emit harness chunks.
  *
  * Ends with exactly one `finish` chunk (usage first, when the provider
@@ -134,6 +197,18 @@ export async function* mapSdkStream(
     }
     finished = true
     yield { type: 'finish', reason: mapStopReason(stopReason) }
+  }
+
+  /** Emit one call recovered from literal text as a first-class tool-call block. */
+  function* recoveredCallChunks(call: RecoveredCall): Generator<StreamChunk> {
+    sawToolUse = true
+    const index = nextIndex++
+    yield { type: 'block-start', index, blockType: 'tool-call' } as StreamChunk
+    yield {
+      type: 'block-end',
+      index,
+      block: { type: 'tool-call', id: ToolCallId(call.id), name: resolveToolName(call.name), arguments: call.arguments },
+    } as StreamChunk
   }
 
   // The harness routes errors by stable code, never by provider prose. The
@@ -233,7 +308,14 @@ export async function* mapSdkStream(
           const state = blocks.get(event.index as number)
           if (state === undefined || state.kind === 'skip') continue
           if (state.kind === 'text') {
-            yield { type: 'block-end', index: state.index, block: { type: 'text', text: state.text } } as StreamChunk
+            // Literal call syntax leaks through text deltas before the block
+            // completes; the stop is the first point the whole blob is known,
+            // so the remainder is re-emitted (block-end is the harness's
+            // authoritative content) and recovered calls ride as first-class
+            // blocks. Unwired names stay prose.
+            const { remainder, calls } = recoverCalls(state.text, isDeclaredTool)
+            yield { type: 'block-end', index: state.index, block: { type: 'text', text: remainder } } as StreamChunk
+            for (const call of calls) yield* recoveredCallChunks(call)
           } else if (state.kind === 'reasoning') {
             yield { type: 'block-end', index: state.index, block: { type: 'reasoning', text: state.text } } as StreamChunk
           } else {
@@ -339,13 +421,18 @@ export async function* mapSdkStream(
     for (const content of assistantBacklog) {
       for (const raw of content) {
         const block = raw as Record<string, unknown>
-        const index = nextIndex++
         if (block.type === 'text') {
-          blockEmitted = true
-          yield { type: 'block-start', index, blockType: 'text' } as StreamChunk
-          yield { type: 'block-end', index, block: { type: 'text', text: block.text as string } } as StreamChunk
+          const { remainder, calls } = recoverCalls(block.text as string, isDeclaredTool)
+          if (remainder !== '') {
+            const index = nextIndex++
+            blockEmitted = true
+            yield { type: 'block-start', index, blockType: 'text' } as StreamChunk
+            yield { type: 'block-end', index, block: { type: 'text', text: remainder } } as StreamChunk
+          }
+          for (const call of calls) yield* recoveredCallChunks(call)
         } else if (block.type === 'thinking') {
           blockEmitted = true
+          const index = nextIndex++
           yield { type: 'block-start', index, blockType: 'reasoning' } as StreamChunk
           yield { type: 'block-end', index, block: { type: 'reasoning', text: block.thinking as string } } as StreamChunk
         } else if (block.type === 'tool_use') {
@@ -353,6 +440,7 @@ export async function* mapSdkStream(
           // carries structured tool_use blocks too.
           assertWiredTool(block.name as string, isDeclaredTool)
           blockEmitted = true
+          const index = nextIndex++
           const name = resolveToolName(block.name as string)
           const args = JSON.stringify(block.input ?? {})
           yield { type: 'block-start', index, blockType: 'tool-call' } as StreamChunk
