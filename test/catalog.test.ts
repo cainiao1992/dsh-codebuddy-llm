@@ -108,7 +108,7 @@ describe('createCatalogLoader', () => {
     const catalog = await loader.load()
     assert.deepEqual(catalog.models.map(entry => entry.id), ['wide', 'reasoning'], 'disabled and empty ids are dropped')
     assert.equal(catalog.models[0]?.name, 'WIDE')
-    assert.equal(catalog.models[0]?.description, 'wide one')
+    assert.equal(catalog.models[0]?.description, 'wide one · 上下文 1000K')
     assert.equal(catalog.models[0]?.provider, 'codebuddy')
     assert.equal(catalog.windows.get('wide'), 1_000_000)
     assert.deepEqual(catalog.reasoning.get('reasoning'), {
@@ -117,6 +117,44 @@ describe('createCatalogLoader', () => {
       canDisableThinking: true,
     })
     assert.equal(rowProbes, 0, 'a raw roster with display text needs no second probe')
+  })
+
+  it('advertises the credit multiplier as the badge and marks free models as a benefit', async () => {
+    const loader = createCatalogLoader({
+      readRaw: async () => [
+        model('paid', { credits: 'x0.29 credits' }),
+        model('free', { credits: 'x0.00 credits' }),
+        model('odd', { credits: 'mystery' }),
+        model('plain'),
+      ],
+      readRows: async () => [],
+    })
+    const catalog = await loader.load()
+    const byId = new Map(catalog.models.map(entry => [entry.id, entry]))
+    assert.deepEqual(byId.get('paid')?.badge, { text: '×0.29', tone: 'neutral' })
+    assert.deepEqual(byId.get('free')?.badge, { text: { en: 'Free', zh: '免费' }, tone: 'success' })
+    assert.equal(byId.get('odd')?.badge, undefined, 'an unparseable credit string carries no badge')
+    assert.equal(byId.get('plain')?.badge, undefined)
+  })
+
+  it('composes the description from locale blurbs, default flag, effort and window', async () => {
+    const loader = createCatalogLoader({
+      readRaw: async () => [
+        model('big', {
+          descriptionZh: '大杯旗舰', descriptionEn: 'Big flagship',
+          maxInputTokens: 960_000, isDefault: true,
+          reasoning: { supportedEfforts: ['low', 'high'], defaultEffort: 'high' },
+        }),
+        model('en-only', { descriptionEn: 'English only', maxInputTokens: 128_000 }),
+        model('facts-only', { maxInputTokens: 200_000, reasoning: { supportedEfforts: ['high'], defaultEffort: 'high' } }),
+      ],
+      readRows: async () => [],
+    })
+    const catalog = await loader.load()
+    const byId = new Map(catalog.models.map(entry => [entry.id, entry]))
+    assert.equal(byId.get('big')?.description, '大杯旗舰 · 官方默认 · 默认思考 high · 上下文 960K')
+    assert.equal(byId.get('en-only')?.description, 'English only · 上下文 128K', 'English is the fallback blurb')
+    assert.equal(byId.get('facts-only')?.description, '默认思考 high · 上下文 200K', 'facts alone still describe the model')
   })
 
   it('falls back to the projected rows when the raw roster carries no display text', async () => {

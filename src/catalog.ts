@@ -17,7 +17,7 @@
  */
 
 import { LlmError } from '@deepseek-ai/dsh-llm'
-import type { LlmModelInfo } from '@deepseek-ai/dsh-llm'
+import type { LlmModelBadge, LlmModelInfo } from '@deepseek-ai/dsh-llm'
 
 import { abortReason, untilAborted } from './async.ts'
 import { PROVIDER } from './shared.ts'
@@ -36,6 +36,13 @@ export type RawCatalogModel = {
   id?: string
   name?: string
   description?: string
+  /** Localized display blurbs the CLI publishes; `descriptionZh` wins when present. */
+  descriptionZh?: string
+  descriptionEn?: string
+  /** Credit multiplier, e.g. "x0.29 credits"; "x0.00" marks a free model. */
+  credits?: string
+  /** The CLI's own default model flag. */
+  isDefault?: boolean
   maxInputTokens?: number
   disabled?: boolean
   reasoning?: { supportedEfforts?: readonly string[]; defaultEffort?: string; canDisableThinking?: boolean }
@@ -104,20 +111,64 @@ export function createCatalogLoader(deps: CatalogDeps): CatalogLoader {
     }
   }
 
+  /**
+   * The credit multiplier as a selector badge. "x0.00" marks a free model —
+   * the one genuinely beneficial distinction, so it gets the success tone;
+   * any other parseable multiplier is a plain fact. An unparseable string
+   * carries no badge rather than guessing.
+   */
+  function badgeOf(credits: string | undefined): LlmModelBadge | undefined {
+    if (credits === undefined) return undefined
+    const match = /^x(\d+(?:\.\d+)?)\s*credits?$/i.exec(credits.trim())
+    if (match === null) return undefined
+    if (Number(match[1]) === 0) return { text: { en: 'Free', zh: '免费' }, tone: 'success' }
+    return { text: `×${match[1]}`, tone: 'neutral' }
+  }
+
+  /**
+   * The searchable description: the CLI's localized blurb when it has one,
+   * plus the facts a picker consumer cares about — default flag, the model's
+   * own default thinking effort, and its context window. Facts-only rows stay
+   * described even when the CLI publishes no blurb.
+   */
+  function describeModel(
+    model: RawCatalogModel,
+    window: number | undefined,
+    reasoning: CatalogReasoning | undefined,
+  ): string | undefined {
+    const blurb = model.descriptionZh ?? model.descriptionEn ?? model.description
+    const facts: string[] = []
+    if (model.isDefault === true) facts.push('官方默认')
+    if (reasoning?.defaultEffort !== undefined) facts.push(`默认思考 ${reasoning.defaultEffort}`)
+    if (window !== undefined) facts.push(`上下文 ${Math.round(window / 1000)}K`)
+    const text = [blurb, ...facts].filter(part => part !== undefined && part !== '').join(' · ')
+    return text === '' ? undefined : text
+  }
+
   /** Rows derived from the raw roster, when it carries display text. */
-  function rowsFromRaw(raw: readonly RawCatalogModel[]): { rows: LlmModelInfo[]; usable: boolean } {
+  function rowsFromRaw(
+    raw: readonly RawCatalogModel[],
+    windows: ReadonlyMap<string, number>,
+    reasoning: ReadonlyMap<string, CatalogReasoning>,
+  ): { rows: LlmModelInfo[]; usable: boolean } {
     const visible = raw.filter(model => model.disabled !== true && typeof model.id === 'string' && model.id !== '')
     const rows = visible.map(model => {
       const id = model.id as string
+      const description = describeModel(model, windows.get(id), reasoning.get(id))
+      const badge = badgeOf(model.credits)
       return {
         provider: PROVIDER,
         id,
         name: model.name !== undefined && model.name !== '' ? model.name : id,
-        ...(model.description === undefined || model.description === '' ? {} : { description: model.description }),
+        ...(description === undefined ? {} : { description }),
+        ...(badge === undefined ? {} : { badge }),
       }
     })
     // A roster of bare ids still needs the projected list for display names.
-    const usable = visible.some(model => (model.name !== undefined && model.name !== '') || model.description !== undefined)
+    const usable = visible.some(model =>
+      (model.name !== undefined && model.name !== '')
+      || model.descriptionZh !== undefined || model.descriptionEn !== undefined
+      || model.description !== undefined)
     return { rows, usable }
   }
 
@@ -159,7 +210,7 @@ export function createCatalogLoader(deps: CatalogDeps): CatalogLoader {
       })
     }
 
-    const fromRaw = rowsFromRaw(raw)
+    const fromRaw = rowsFromRaw(raw, windows, reasoning)
     let models: LlmModelInfo[] = fromRaw.usable ? fromRaw.rows : []
     if (models.length === 0 && !fromRaw.usable) models = await readFallbackRows(signal)
     if (models.length === 0) models = fromRaw.rows
