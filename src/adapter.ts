@@ -101,8 +101,20 @@ const HISTORY_DRAIN_TIMEOUT_MS = 15_000
 /** The in-process MCP server must not hold the generation's cleanup open. */
 const TOOL_SERVER_CLOSE_TIMEOUT_MS = 5_000
 
-/** Fields the CLI has no channel for; fail loudly instead of silently degrading. */
-const UNSUPPORTED_OPTION_FIELDS = ['maxTokens', 'temperature', 'stop'] as const
+/** Fields the CLI has no channel for at all; fail loudly instead of silently degrading. */
+const UNSUPPORTED_OPTION_FIELDS = ['temperature', 'stop'] as const
+
+/**
+ * The CLI's documented output-ceiling env knob: "sets the maximum output
+ * tokens for most requests". It is the only channel the bundled CLI exposes
+ * for a per-request output limit — `SessionOptions` has no maxTokens field and
+ * no CLI flag exists — and the CLI clamps it against the model's own
+ * maxOutputTokens, so forwarding can only lower the ceiling, never raise it.
+ */
+const MAX_OUTPUT_TOKENS_ENV = 'CODEBUDDY_CODE_MAX_OUTPUT_TOKENS'
+
+/** The CLI's own validation caps this env var at 100k; clamping here keeps the channel value deterministic. */
+const MAX_OUTPUT_TOKENS_ENV_CEILING = 100_000
 
 /** Failure codes that mean "the CLI run itself went wrong" and are worth a stateless retry. */
 const RESUME_RETRYABLE_CODES = new Set(['SERVER', 'TRANSPORT', 'RATE_LIMIT', 'TIMEOUT', 'STREAM_CLOSED', 'EMPTY_RESPONSE'])
@@ -195,6 +207,8 @@ export class CodeBuddyLlmAdapter extends LlmAdapter {
   private readonly catalog: ReturnType<typeof createCatalogLoader>
   /** Log the init tool registry once per adapter, never per generation. */
   private loggedInitRegistry = false
+  /** Warn about an unusable maxTokens hint once per adapter, never per generation. */
+  private warnedMaxTokens = false
 
   constructor(
     private readonly configSource: () => PluginConfig,
@@ -449,6 +463,18 @@ export class CodeBuddyLlmAdapter extends LlmAdapter {
     options: GenerateOptions,
     toolServer: ToolServer | undefined,
   ): SdkSessionOptions {
+    const env = childEnv(config)
+    const maxTokens = forwardableMaxTokens(options.maxTokens)
+    if (maxTokens !== undefined) {
+      const effective = outputCeiling(env[MAX_OUTPUT_TOKENS_ENV], maxTokens)
+      env[MAX_OUTPUT_TOKENS_ENV] = String(effective)
+      if (effective !== maxTokens) {
+        this.logger?.debug?.('dsh-codebuddy-llm: maxTokens=%d narrowed to %d by an existing %s cap or the CLI ceiling',
+          maxTokens, effective, MAX_OUTPUT_TOKENS_ENV)
+      }
+    } else if (options.maxTokens !== undefined) {
+      this.noteIgnoredMaxTokens(options.maxTokens)
+    }
     const sdkOptions: SdkSessionOptions = {
       model: options.model,
       maxTurns: 1,
@@ -465,7 +491,7 @@ export class CodeBuddyLlmAdapter extends LlmAdapter {
       // here: the gateway rejects another agent harness's identity in the
       // system field as an unapproved channel (HTTP 400).
       systemPrompt: NEUTRAL_SYSTEM_PROMPT,
-      env: childEnv(config),
+      env,
       // Always the SDK's own payload: the CLI is an implementation detail of
       // this adapter registration, never a value a user can point somewhere else.
       pathToCodebuddyCode: resolveCodebuddyPayload().path,
@@ -493,6 +519,20 @@ export class CodeBuddyLlmAdapter extends LlmAdapter {
     this.logger?.debug?.(
       'dsh-codebuddy-llm: the CLI init message lists %d registered tools (permission-filtered registry, not the enabled set)',
       init.tools.length,
+    )
+  }
+
+  /**
+   * An unusable hint must not fail the generation — DSH materializes maxTokens
+   * on ordinary requests — but it must not vanish either. Once per adapter,
+   * never per generation.
+   */
+  private noteIgnoredMaxTokens(value: number): void {
+    if (this.warnedMaxTokens) return
+    this.warnedMaxTokens = true
+    this.logger?.warn?.(
+      'dsh-codebuddy-llm: ignoring maxTokens=%s; expected a positive integer, the CLI keeps its own output limit',
+      value,
     )
   }
 
@@ -632,6 +672,28 @@ function toolNameTable(tools: readonly ToolSchema[]): ToolNameTable {
     resolve: name => byReported.get(name) ?? name,
     declares: name => byReported.has(name),
   }
+}
+
+/**
+ * The request's maxTokens is a ceiling hint, not a command the CLI can be
+ * given per call. Only a positive integer fits the env channel; `0`,
+ * negatives, `NaN` and fractions are ignored and reported once, never fatal.
+ * A hint above the channel's 100k ceiling is clamped, which still honors
+ * "at most" because the clamped value never exceeds the request.
+ */
+function forwardableMaxTokens(value: number | undefined): number | undefined {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value <= 0) return undefined
+  return Math.min(value, MAX_OUTPUT_TOKENS_ENV_CEILING)
+}
+
+/**
+ * The effective ceiling written to the env: the tighter of the hint and any
+ * cap the host or config already set. A user-configured cap is an outer
+ * policy — the hint may lower it, never lift it.
+ */
+function outputCeiling(configured: string | undefined, hint: number): number {
+  const existing = Number.parseInt(configured ?? '', 10)
+  return Number.isFinite(existing) && existing > 0 ? Math.min(existing, hint) : hint
 }
 
 function assertSupported(options: GenerateOptions): void {

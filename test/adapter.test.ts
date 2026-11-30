@@ -151,6 +151,9 @@ const catalogDeps = (rawCatalog: AdapterDeps['rawCatalog']): AdapterDeps => ({
 const adapterWith = (source: SessionSource, deps: AdapterDeps = {}): CodeBuddyLlmAdapter =>
   new CodeBuddyLlmAdapter(CONFIG, undefined, { sessionSource: source, ...deps })
 
+const envOf = (created: FakeSource['created'][number]): Record<string, string | undefined> =>
+  created.options.env as Record<string, string | undefined>
+
 async function collect(adapter: CodeBuddyLlmAdapter, options: GenerateOptions): Promise<StreamChunk[]> {
   const chunks: StreamChunk[] = []
   for await (const chunk of adapter.stream(options)) chunks.push(chunk)
@@ -315,16 +318,80 @@ describe('CodeBuddyLlmAdapter (scripted V2 sessions)', () => {
     assert.equal((chunks.at(-1) as { reason: { kind: string } }).reason.kind, 'stop')
   })
 
-  it('request-construction errors do NOT trigger the stateless retry', async () => {
-    const source = fakeSource([])
-    const adapter = adapterWith(source)
-
-    const history = [user('x'), assistantWith('hi', { response: { systemFingerprint: '', toolsFingerprint: '', fingerprints: [], cliSessionId: 'sess-x', model: 'm' } })]
-    await assert.rejects(
-      collect(adapter, { provider: 'codebuddy', model: 'm', messages: history, tools: [], maxTokens: 100 } as GenerateOptions),
-      (error: any) => error.code === 'UNSUPPORTED_OPTION',
+  it('forwards maxTokens as the CLI output-ceiling env, clamped to the channel ceiling', async () => {
+    const source = fakeSource([
+      fakeSession({ sessionId: 'sess-mt1', answer: textRound('sess-mt1', 'ok') }),
+      fakeSession({ sessionId: 'sess-mt2', answer: textRound('sess-mt2', 'ok') }),
+    ])
+    // Blank the inherited variable so the assertion does not depend on the host env.
+    const adapter = new CodeBuddyLlmAdapter(
+      () => ({ env: { CODEBUDDY_CODE_MAX_OUTPUT_TOKENS: '' }, authMethod: 'env' }),
+      undefined,
+      { sessionSource: source },
     )
-    assert.equal(source.created.length, 0, 'fails before any CLI run')
+
+    await collect(adapter, { provider: 'codebuddy', model: 'm', messages: [user('x')], tools: [], maxTokens: 2048 })
+    await collect(adapter, { provider: 'codebuddy', model: 'm', messages: [user('y')], tools: [], maxTokens: 200_000 })
+
+    assert.equal(source.created.length, 2)
+    assert.equal(envOf(source.created[0]!).CODEBUDDY_CODE_MAX_OUTPUT_TOKENS, '2048')
+    assert.equal(envOf(source.created[1]!).CODEBUDDY_CODE_MAX_OUTPUT_TOKENS, '100000')
+  })
+
+  it('keeps a smaller configured output ceiling when maxTokens asks for more', async () => {
+    const source = fakeSource([fakeSession({ sessionId: 'sess-cap', answer: textRound('sess-cap', 'ok') })])
+    const adapter = new CodeBuddyLlmAdapter(
+      () => ({ env: { CODEBUDDY_CODE_MAX_OUTPUT_TOKENS: '1024' }, authMethod: 'env' }),
+      undefined,
+      { sessionSource: source },
+    )
+
+    await collect(adapter, { provider: 'codebuddy', model: 'm', messages: [user('x')], tools: [], maxTokens: 8192 })
+
+    assert.equal(envOf(source.created[0]!).CODEBUDDY_CODE_MAX_OUTPUT_TOKENS, '1024')
+  })
+
+  it('ignores an invalid maxTokens and warns once per adapter', async () => {
+    const source = fakeSource([
+      fakeSession({ sessionId: 'sess-i1', answer: textRound('sess-i1', 'ok') }),
+      fakeSession({ sessionId: 'sess-i2', answer: textRound('sess-i2', 'ok') }),
+      fakeSession({ sessionId: 'sess-i3', answer: textRound('sess-i3', 'ok') }),
+      fakeSession({ sessionId: 'sess-i4', answer: textRound('sess-i4', 'ok') }),
+    ])
+    const warns: string[] = []
+    const adapter = new CodeBuddyLlmAdapter(CONFIG, { warn: format => warns.push(String(format)) }, { sessionSource: source })
+
+    for (const maxTokens of [0, -1, Number.NaN, 1.5]) {
+      await collect(adapter, { provider: 'codebuddy', model: 'm', messages: [user('x')], tools: [], maxTokens })
+    }
+
+    assert.equal(source.created.length, 4, 'every generation still runs')
+    assert.equal(warns.length, 1, 'warned once for the whole adapter, not per generation')
+    assert.match(warns[0] ?? '', /maxTokens/)
+    for (const created of source.created) {
+      assert.ok(!['0', '-1', 'NaN', '1.5'].includes(envOf(created).CODEBUDDY_CODE_MAX_OUTPUT_TOKENS ?? ''),
+        'an invalid hint never reaches the CLI env')
+    }
+  })
+
+  it('still rejects temperature and stop before spawning the CLI', async () => {
+    const temperatureSource = fakeSource([])
+    await assert.rejects(
+      collect(adapterWith(temperatureSource), {
+        provider: 'codebuddy', model: 'm', messages: [user('x')], tools: [], temperature: 0.5,
+      }),
+      (error: any) => error.code === 'UNSUPPORTED_OPTION' && /temperature/.test(error.message),
+    )
+    assert.equal(temperatureSource.created.length, 0)
+
+    const stopSource = fakeSource([])
+    await assert.rejects(
+      collect(adapterWith(stopSource), {
+        provider: 'codebuddy', model: 'm', messages: [user('x')], tools: [], stop: ['STOP'],
+      }),
+      (error: any) => error.code === 'UNSUPPORTED_OPTION' && /stop/.test(error.message),
+    )
+    assert.equal(stopSource.created.length, 0)
   })
 
   it('rejects an effort the CLI has no channel for instead of silently dropping it', async () => {

@@ -24,6 +24,7 @@ All notable changes to this project are recorded here. The format follows
 
 ### Fixed
 
+- `maxTokens` no longer fails a generation with `UNSUPPORTED_OPTION`. DSH materializes it on ordinary requests even when the adapter declares no `defaultMaxTokens`, so a positive integer now rides the CLI's documented `CODEBUDDY_CODE_MAX_OUTPUT_TOKENS` env (the tighter of the request, any configured cap, and the CLI's 100k channel ceiling), while invalid values are ignored with one warning per adapter. `temperature` and `stop` remain rejected.
 - The runtime tool tripwire now admits this request's declared DSH tool names (original or sanitized form, case-sensitive) in addition to the `mcp__dsh__*` namespace: the CLI can report a bare `bash` on the assistant-rebuild path, which previously failed the generation with `INVALID_CONFIG`. Undeclared built-ins still fail closed.
 - History serialization escapes marker syntax in model-visible content, so messages cannot forge role or tool boundaries.
 - Tool names that collide after CLI sanitization now fail the request before a CLI run starts.

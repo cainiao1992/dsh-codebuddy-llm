@@ -60,7 +60,7 @@ owner: cainiao
 | `persistSession` | `true` | 续传依赖 CLI transcript 落盘 |
 | `systemPrompt` | 中性短句 `You are an AI agent powered by Agent Harness.` | 网关拒绝其他 harness 的身份声明，见 ADR-0001 |
 | `pathToCodebuddyCode` | `resolveCodebuddyPayload().path` | 只使用 SDK 自带 payload |
-| `env` | `childEnv(config)` | 与目录、账户、登录共用同一套环境组装（第 7 节） |
+| `env` | `childEnv(config)`，并按本轮 `maxTokens` 叠加 `CODEBUDDY_CODE_MAX_OUTPUT_TOKENS` | 与目录、账户、登录共用同一套环境组装（第 7 节）；输出上限走 CLI 自己的环境变量通道 |
 
 ### 3.2 请求字段映射
 
@@ -73,10 +73,11 @@ owner: cainiao
 | `reasoningEffort` 其他值 | 传给 `options.effort`；只接受 `minimal` / `low` / `medium` / `high` / `xhigh` / `max` |
 | `reasoningEffort` 缺失 | 不传，交给 CLI 默认 |
 | `signal` | abort 时调用 `session.interrupt()`；流排空后 MUST 显式抛 `ABORTED`；`finally` 中等待中断完成并 `session.close()` |
-| `maxTokens` / `temperature` / `stop` | MUST 抛 `UNSUPPORTED_OPTION`，不得静默丢弃 |
+| `maxTokens` | 正整数时作为输出上限提示转发到 CLI 子进程的 `CODEBUDDY_CODE_MAX_OUTPUT_TOKENS`：与宿主 / 配置里已有的同名值取小，超过 100k 截为 100k（CLI 通道上限）；非法值（0、负数、`NaN`、非整数）忽略并 per-adapter warn 一次；MUST NOT 让生成失败 |
+| `temperature` / `stop` | MUST 抛 `UNSUPPORTED_OPTION`，不得静默丢弃 |
 | `purpose` | 强制全量；不得续传，不得发布 replay state |
 
-不支持的字段或档位 MUST 在创建 CLI 之前失败。
+`temperature` / `stop` 与不支持的档位 MUST 在创建 CLI 之前失败；`maxTokens` 的非法值只忽略并记录，不得失败。`maxTokens` 是上限提示而非逐请求参数：该环境变量作用于本次 CLI 子进程内的多数请求（含 CLI 自身的压缩 / 摘要请求），只能收紧，不能突破模型自身的 `maxOutputTokens`。
 
 全量轮发送前 MUST 仅删除系统提示词开头的 `You are an AI agent powered by DeepSeek Harness.` 一整句，其余原文透传，不做其他字样替换；剥离后为空时不发送 `<system_instructions>` 包装。resume 轮不重复发送系统提示词（它已在首轮 CLI transcript 中）。
 
@@ -194,7 +195,7 @@ DSH 工具 MUST 通过进程内 SDK MCP 服务器暴露（`{ type: 'sdk', name: 
 - `listModels()` MUST 返回 `{ provider, id, name, description? }`。
 - `resolveModel()` 的 `context.contextWindow` MUST 只取该模型自己的 `maxInputTokens`（仅接受正整数）；目录中无窗口时 MUST NOT 声明该字段，不得继承其他模型或 provider 级默认值。
 - `reasoning.efforts` MUST 取该模型自己的 `supportedEfforts`，按 `minimal` → `low` → `medium` → `high` → `xhigh` → `max` 排序；`off` 仅当 `canDisableThinking === true` 时出现；模型无任何档位时 MUST 回退到保守集 `off` / `low` / `medium` / `high`，不得输出空列表（空列表会让 dsh-llm 拒绝整个 provider 目录）。`defaultEffort` 仅当模型声明且落在可选集合内时出现。
-- MUST NOT 声明 `defaultMaxTokens`、`systemPromptUpdate`、`toolUpdate`、`inputModalities`；`defaultMaxTokens` 会被运行时物化成 `maxTokens`，而 CLI 无此通道。
+- MUST NOT 声明 `defaultMaxTokens`、`systemPromptUpdate`、`toolUpdate`、`inputModalities`；`defaultMaxTokens` 会被运行时物化成每次请求的 `maxTokens`，适配器把该值当输出上限提示转发（第 3.2 节），不应由目录替 DSH 声明这个默认值。
 - `/models` 默认读取同一份缓存；请求体为 `{ refresh: true }` 时 MUST 调用适配器的 `refreshCatalog()` 清空缓存并重新探测（设置页「重新读取」按钮即如此）。自动读取仍受 300 秒 TTL 约束，手动刷新绕过 TTL。
 
 ## 7. 配置
@@ -299,7 +300,7 @@ Host 半侧在 `ctx.inject(['webServer'])` 中注册 `/dsh-codebuddy-llm/*`，�
 | AC-ADP-1 | 新请求走 create + 全量 prompt；自然续接走 resume + 增量 prompt |
 | AC-ADP-2 | 指纹（system / tools / model / effort，scope 两方都有值时）任一变化或历史回退时回到全量；purpose 不续传不发布状态 |
 | AC-ADP-3 | resume 失败且未产出 chunk 时只降级一次；已产出后不重放；请求构造错误不触发降级 |
-| AC-ADP-4 | 固定 SessionOptions 形状正确；不支持的 effort / 字段抛 `UNSUPPORTED_OPTION` |
+| AC-ADP-4 | 固定 SessionOptions 形状正确；`maxTokens` 作为上限提示转发（与已有值取小、100k 截断），非法值忽略且只 warn 一次；`temperature` / `stop` 与不支持的 effort 抛 `UNSUPPORTED_OPTION` |
 | AC-ADP-5 | 工具轮 finish 为 `tool-calls` 且不发布 replay state |
 | AC-SER-1 | 全量格式：history 包装、尾段外置、tool_call / tool_result 关联、developer 文本、reasoning 丢弃 |
 | AC-SER-2 | 标记转义覆盖 user / assistant / tool / developer，systemPrompt 不受影响 |

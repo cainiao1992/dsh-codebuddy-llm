@@ -11,7 +11,7 @@
 ## Decision
 
 1. 配置面只保留 `env` 与 `authMethod` 两个字段；未知键由 `resolvePluginConfig` 丢弃，旧 profile 残留键在下次保存时清除。
-2. 所有 CLI 子进程共用 `childEnv(config)`：先取宿主环境，再叠加配置；browser 模式把凭据变量置空（包括宿主环境中的同名变量）。
+2. 所有 CLI 子进程共用 `childEnv(config)`：先取宿主环境，再叠加配置；browser 模式把凭据变量置空（包括宿主环境中的同名变量）。生成会话在此之上把本轮的 `maxTokens` 作为只收紧的上限提示写入 `CODEBUDDY_CODE_MAX_OUTPUT_TOKENS`（与已有值取小）；该变量没有独立配置字段（仍可经 `env` 传入），也不改变 `temperature` / `stop` 的拒绝策略。
 3. 目录以原始清单为主来源，投影清单只在缺显示文本或原始探测失败时回退；原始清单提供 id、名称、窗口与推理档。
 4. 目录缓存 TTL 300 秒，并发读取 single-flight，单次探测（含回退）30 秒上限；失败不写入缓存；`refresh()` 清缓存后重新探测。
 5. 窗口与推理档按模型解析，不声明 provider 级默认值；无窗口时不声明，无档位时回退保守集。

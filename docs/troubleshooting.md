@@ -2,6 +2,16 @@
 
 按「症状 → 原因 → 动作」组织。规范见 [`SPEC.md`](SPEC.md)，兼容性背景见 [`compatibility.md`](compatibility.md)。
 
+## 生成报 `unsupported request option(s): maxTokens`
+
+**原因**：旧版本把 `maxTokens` 当作 CLI 没有通道的字段直接拒绝（`UNSUPPORTED_OPTION`）。DSH 宿主在普通请求里也会物化 `maxTokens`，于是整轮生成失败。当前版本已改为上限提示，不再失败。
+
+**动作**：
+
+1. 确认加载的是当前版本；仍报该文案说明 profile 里还是旧代码，重启宿主后再试。
+2. 当前行为：正整数经 CLI 的 `CODEBUDDY_CODE_MAX_OUTPUT_TOKENS` 转发，与宿主 / 配置里已有的同名值取小，只收紧、不突破模型自身的 `maxOutputTokens`；非法值（0、负数、`NaN`、非整数）只 warn 一次并忽略。
+3. 不要为了绕过而删改 DSH 请求；`temperature` / `stop` 仍按设计拒绝（宿主默认不会发这两个字段）。
+
 ## 生成报 `400 unapproved channel`
 
 **原因**：网关把请求判为未批准渠道。CLI 把服务端的 401 包装成 HTTP 400 并标记不可重试。常见触发是 `systemPrompt` 中携带了其他 agent harness 的身份声明；区域、key 类型、服务地址不匹配也会导致同类拒绝。不是 UA 问题，重试不会生效。
