@@ -1,0 +1,5 @@
+# Register the CodeBuddy LLM provider. Credentials come from the local
+# CodeBuddy CLI sign-in (~/.codebuddy) unless `config.env` supplies them.
+- insert:
+    - id: codebuddy-llm
+      name: dsh-codebuddy-llm

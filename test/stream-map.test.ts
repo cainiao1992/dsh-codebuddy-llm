@@ -1,0 +1,291 @@
+/**
+ * Behavior tests for the SDK-message → StreamChunk converter.
+ *
+ * Every fixture mirrors a message shape observed in a live CLI run (see the
+ * smoke scripts): stream_event payloads follow the Anthropic raw stream
+ * event union, the CLI emits several assistant messages per generation, a
+ * tool-call round ends with a synthetic "Max turns" assistant message, a
+ * user tool_result echo, and an ExecutionError thrown out of the iterator.
+ */
+import assert from 'node:assert/strict'
+import { describe, it } from 'node:test'
+
+import { ExecutionError } from '@tencent-ai/agent-sdk'
+import { ToolCallId } from '@deepseek-ai/dsh-llm'
+import type { StreamChunk } from '@deepseek-ai/dsh-llm'
+
+import { mapSdkStream } from '../src/stream-map.ts'
+
+type SdkMessage = any
+
+/** Keep the DSH original for mcp__dsh__-prefixed names, pass everything else through. */
+const resolveName = (name: string) => name.startsWith('mcp__dsh__') ? name.slice('mcp__dsh__'.length) : name
+
+async function collect(source: Iterable<SdkMessage> | AsyncIterable<SdkMessage>, thrower?: () => never): Promise<StreamChunk[]> {
+  const wrapped = (async function* () {
+    for await (const message of source) yield message
+    if (thrower !== undefined) thrower()
+  })()
+  const chunks: StreamChunk[] = []
+  for await (const chunk of mapSdkStream(wrapped, resolveName)) chunks.push(chunk)
+  return chunks
+}
+
+function streamEvent(event: Record<string, unknown>): SdkMessage {
+  return { type: 'stream_event', event, parent_tool_use_id: null, uuid: 'u', session_id: 's' }
+}
+
+const assistant = (content: Record<string, unknown>[], stopReason: string | null = null): SdkMessage => ({
+  type: 'assistant',
+  uuid: 'u',
+  session_id: 's',
+  parent_tool_use_id: null,
+  message: { id: 'msg_1', type: 'message', role: 'assistant', model: 'm', content, stop_reason: stopReason, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } },
+})
+
+const result = (subtype: string, extra: Record<string, unknown> = {}): SdkMessage => ({
+  type: 'result',
+  subtype,
+  uuid: 'u',
+  session_id: 's',
+  duration_ms: 1,
+  duration_api_ms: 1,
+  is_error: subtype !== 'success',
+  num_turns: 1,
+  total_cost_usd: 0,
+  usage: { input_tokens: 0, output_tokens: 0 },
+  permission_denials: [],
+  ...extra,
+})
+
+const textStart = (index: number) => streamEvent({ type: 'content_block_start', index, content_block: { type: 'text', text: '' } })
+const textDelta = (index: number, text: string) => streamEvent({ type: 'content_block_delta', index, delta: { type: 'text_delta', text } })
+const blockStop = (index: number) => streamEvent({ type: 'content_block_stop', index })
+const messageDelta = (stopReason: string | null, usage?: Record<string, unknown>) =>
+  streamEvent({ type: 'message_delta', delta: { stop_reason: stopReason, stop_sequence: null }, ...(usage === undefined ? {} : { usage }) })
+
+describe('mapSdkStream', () => {
+  it('maps a plain streaming generation: reasoning + text blocks, usage before finish(stop)', async () => {
+    const chunks = await collect([
+      streamEvent({ type: 'message_start', message: { id: 'msg_1', type: 'message', role: 'assistant', model: 'glm', content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 10, output_tokens: 0 } } }),
+      streamEvent({ type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '', signature: '' } }),
+      streamEvent({ type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'why' } }),
+      streamEvent({ type: 'content_block_delta', index: 0, delta: { type: 'signature_delta', signature: 'sig' } }),
+      blockStop(0),
+      textStart(1),
+      textDelta(1, 'Hel'),
+      textDelta(1, 'lo'),
+      blockStop(1),
+      messageDelta('end_turn', { input_tokens: 24703, output_tokens: 121, cache_read_input_tokens: 2560, cache_creation_input_tokens: 0 }),
+      streamEvent({ type: 'message_stop' }),
+      assistant([{ type: 'thinking', thinking: 'why', signature: 'sig' }]),
+      assistant([{ type: 'text', text: 'Hello' }], 'end_turn'),
+      result('success'),
+    ])
+
+    assert.deepEqual(chunks, [
+      { type: 'block-start', index: 0, blockType: 'reasoning' },
+      { type: 'reasoning-delta', index: 0, text: 'why' },
+      { type: 'block-end', index: 0, block: { type: 'reasoning', text: 'why' } },
+      { type: 'block-start', index: 1, blockType: 'text' },
+      { type: 'text-delta', index: 1, text: 'Hel' },
+      { type: 'text-delta', index: 1, text: 'lo' },
+      { type: 'block-end', index: 1, block: { type: 'text', text: 'Hello' } },
+      { type: 'usage', usage: { inputTokens: 24703, outputTokens: 121, cacheReadTokens: 2560, cacheWriteTokens: 0 } },
+      { type: 'finish', reason: { kind: 'stop' } },
+    ])
+  })
+
+  it('maps a tool-call round: raw JSON argument deltas, then finish(tool-calls) despite the Max-turns error', async () => {
+    const chunks = await collect([
+      textStart(0),
+      textDelta(0, 'checking'),
+      blockStop(0),
+      streamEvent({ type: 'content_block_start', index: 2, content_block: { type: 'tool_use', id: 'call_a1', name: 'mcp__dsh__get_weather', input: {} } }),
+      streamEvent({ type: 'content_block_delta', index: 2, delta: { type: 'input_json_delta', partial_json: '{"city":' } }),
+      streamEvent({ type: 'content_block_delta', index: 2, delta: { type: 'input_json_delta', partial_json: '"北京"}' } }),
+      blockStop(2),
+      messageDelta('tool_use', { input_tokens: 100, output_tokens: 20 }),
+      assistant([{ type: 'text', text: 'checking' }]),
+      assistant([{ type: 'tool_use', id: 'call_a1', name: 'mcp__dsh__get_weather', input: { city: '北京' } }], 'tool_use'),
+      // CLI-synthetic noise after the terminal stop reason.
+      assistant([{ type: 'text', text: 'Max turns (1) exceeded' }]),
+      { type: 'user', uuid: 'u', session_id: 's', parent_tool_use_id: null, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call_a1', content: [{ type: 'text', text: 'placeholder' }] }] } },
+    ], () => { throw new ExecutionError(['Max turns (1) exceeded'], 'error_during_execution') })
+
+    assert.deepEqual(chunks, [
+      { type: 'block-start', index: 0, blockType: 'text' },
+      { type: 'text-delta', index: 0, text: 'checking' },
+      { type: 'block-end', index: 0, block: { type: 'text', text: 'checking' } },
+      { type: 'block-start', index: 1, blockType: 'tool-call' },
+      { type: 'tool-call-delta', index: 1, id: ToolCallId('call_a1'), name: 'get_weather', argumentsDelta: '{"city":' },
+      { type: 'tool-call-delta', index: 1, id: ToolCallId('call_a1'), name: 'get_weather', argumentsDelta: '"北京"}' },
+      { type: 'block-end', index: 1, block: { type: 'tool-call', id: ToolCallId('call_a1'), name: 'get_weather', arguments: '{"city":"北京"}' } },
+      { type: 'usage', usage: { inputTokens: 100, outputTokens: 20 } },
+      { type: 'finish', reason: { kind: 'tool-calls' } },
+    ])
+  })
+
+  it('unwraps the mcp__dsh__ prefix in the emitted block name', async () => {
+    const chunks = await collect([
+      streamEvent({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'c1', name: 'mcp__dsh__read_file', input: {} } }),
+      blockStop(0),
+      messageDelta('tool_use', { input_tokens: 1, output_tokens: 1 }),
+      result('success'),
+    ])
+    const end = chunks.find(chunk => chunk.type === 'block-end') as { block: { name: string } }
+    assert.equal(end.block.name, 'read_file')
+  })
+
+  it('classifies a 429 execution error as RATE_LIMIT with the status attached', async () => {
+    await assert.rejects(
+      collect([
+        textStart(0),
+        textDelta(0, '429 您的使用量已超出频率限制'),
+        blockStop(0),
+        assistant([{ type: 'text', text: '429 您的使用量已超出频率限制' }]),
+      ], () => { throw new ExecutionError(['429 您的使用量已超出频率限制，将在明天重置。'], 'error_during_execution') }),
+      (error: any) => {
+        assert.equal(error.code, 'RATE_LIMIT')
+        assert.equal(error.failure.status, 429)
+        assert.ok(error.message.includes('429'))
+        return true
+      },
+    )
+  })
+
+  it('throws EMPTY_RESPONSE when the stream ends with no content blocks', async () => {
+    await assert.rejects(collect([result('success')]), (error: any) => error.code === 'EMPTY_RESPONSE')
+  })
+
+  it('throws SERVER for a non-429 execution error without tool use', async () => {
+    await assert.rejects(
+      collect([], () => { throw new ExecutionError(['connection reset'], 'error_during_execution') }),
+      (error: any) => error.code === 'SERVER' && error.message.includes('connection reset'),
+    )
+  })
+
+  it('treats an error_max_turns result with emitted tool use as a normal tool-calls finish', async () => {
+    const chunks = await collect([
+      streamEvent({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'c1', name: 'bash', input: {} } }),
+      blockStop(0),
+      messageDelta('tool_use'),
+      result('error_max_turns'),
+    ])
+    assert.deepEqual(chunks.at(-1), { type: 'finish', reason: { kind: 'tool-calls' } })
+  })
+
+  it('maps max_tokens stop reason to the max-tokens finish', async () => {
+    const chunks = await collect([
+      textStart(0),
+      textDelta(0, 'cut'),
+      blockStop(0),
+      messageDelta('max_tokens', { input_tokens: 5, output_tokens: 3 }),
+      result('success'),
+    ])
+    assert.deepEqual(chunks.at(-1), { type: 'finish', reason: { kind: 'max-tokens' } })
+  })
+
+  it('omits the usage chunk when no message_delta carries usage', async () => {
+    const chunks = await collect([textStart(0), textDelta(0, 'hi'), blockStop(0), messageDelta('end_turn'), result('success')])
+    assert.ok(!chunks.some(chunk => chunk.type === 'usage'))
+    assert.deepEqual(chunks.at(-1), { type: 'finish', reason: { kind: 'stop' } })
+  })
+
+  it('rebuilds the whole generation from assistant messages when no stream events arrive', async () => {
+    const chunks = await collect([
+      assistant([{ type: 'thinking', thinking: 'why', signature: '' }]),
+      assistant([{ type: 'text', text: 'Hello' }], 'end_turn'),
+      result('success'),
+    ])
+    assert.deepEqual(chunks, [
+      { type: 'block-start', index: 0, blockType: 'reasoning' },
+      { type: 'block-end', index: 0, block: { type: 'reasoning', text: 'why' } },
+      { type: 'block-start', index: 1, blockType: 'text' },
+      { type: 'block-end', index: 1, block: { type: 'text', text: 'Hello' } },
+      { type: 'finish', reason: { kind: 'stop' } },
+    ])
+  })
+
+  it('ignores CLI-synthetic assistant messages after the first terminal stop reason', async () => {
+    const chunks = await collect([
+      textStart(0),
+      textDelta(0, 'real'),
+      blockStop(0),
+      messageDelta('end_turn'),
+      assistant([{ type: 'text', text: 'Max turns (1) exceeded' }]),
+      result('success'),
+    ])
+    const deltas = chunks.filter(chunk => chunk.type === 'text-delta') as { text: string }[]
+    assert.deepEqual(deltas.map(delta => delta.text), ['real'])
+  })
+
+  it('emits nothing after finish and releases the source iterator', async () => {
+    let returned = false
+    const source = (async function* () {
+      yield textStart(0)
+      yield textDelta(0, 'hi')
+      yield blockStop(0)
+      yield messageDelta('end_turn')
+      yield result('success')
+      yield assistant([{ type: 'text', text: 'late' }])
+    })()
+    const original = source.return.bind(source)
+    source.return = (value?: void | PromiseLike<void>) => { returned = true; return original(value) }
+    const chunks = await collect(source)
+    assert.deepEqual(chunks.at(-1), { type: 'finish', reason: { kind: 'stop' } })
+    assert.ok(returned)
+  })
+
+  it('keeps tool-calls when the CLI appends a second, trailing stop_reason', async () => {
+    // Live behavior: a tool round arrives as message_delta(tool_use), then the
+    // CLI's agent-loop bookkeeping emits another message_delta(end_turn). The
+    // round must still finish as tool-calls even when the result is success.
+    const chunks = await collect([
+      streamEvent({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'c1', name: 'bash', input: {} } }),
+      blockStop(0),
+      messageDelta('tool_use', { input_tokens: 10, output_tokens: 2 }),
+      messageDelta('end_turn'),
+      assistant([{ type: 'tool_use', id: 'c1', name: 'bash', input: {} }], 'tool_use'),
+      result('success'),
+    ])
+    assert.deepEqual(chunks.at(-1), { type: 'finish', reason: { kind: 'tool-calls' } })
+  })
+
+  it('keeps a plain stop when only text was emitted before a trailing tool_use-less delta', async () => {
+    const chunks = await collect([
+      textStart(0),
+      textDelta(0, 'done'),
+      blockStop(0),
+      messageDelta('end_turn', { input_tokens: 5, output_tokens: 1 }),
+      result('success'),
+    ])
+    assert.deepEqual(chunks.at(-1), { type: 'finish', reason: { kind: 'stop' } })
+  })
+
+  // The classifier parses provider prose (agent-sdk 0.3.x ships no structured
+  // error taxonomy); each fixture below is REAL CLI error text, so a CLI
+  // rewording fails these tests instead of degrading to SERVER in production.
+  describe('classifyFailure fixtures (real CLI error prose)', () => {
+    it('routes the live 429 quota text to RATE_LIMIT', async () => {
+      await assert.rejects(
+        collect([], () => { throw new ExecutionError(['429 您的使用量已超出频率限制，将在 2026-12-01 00:01:55 UTC+8 重置，您也可以切换其他模型继续使用。'], 'error_during_execution') }),
+        (error: any) => error.code === 'RATE_LIMIT' && error.failure.status === 429,
+      )
+    })
+
+    it('routes a context-window overflow text to CONTEXT_WINDOW_EXCEEDED', async () => {
+      await assert.rejects(
+        collect([], () => { throw new ExecutionError(["This model's maximum context length is 128000 tokens. However, your messages resulted in 132000 tokens."], 'error_during_execution') }),
+        (error: any) => error.code === 'CONTEXT_WINDOW_EXCEEDED',
+      )
+    })
+
+    it('routes an unknown-model text to UNKNOWN_MODEL', async () => {
+      await assert.rejects(
+        collect([], () => { throw new ExecutionError(['model glm-99.9 not found; available models: glm-5.3, hy4std'], 'error_during_execution') }),
+        (error: any) => error.code === 'UNKNOWN_MODEL',
+      )
+    })
+  })
+})
