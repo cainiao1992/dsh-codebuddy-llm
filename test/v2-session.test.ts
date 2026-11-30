@@ -15,7 +15,8 @@ import { MessageId } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, RequestMessage } from '@deepseek-ai/dsh-llm'
 
 import { CodeBuddyLlmAdapter } from '../src/adapter.ts'
-import type { AdapterDeps, SessionLike, SessionSource } from '../src/adapter.ts'
+import type { AdapterDeps, SessionSource } from '../src/adapter.ts'
+import type { SdkMessage, SessionLike } from '../src/sdk-compat.ts'
 import { fingerprintJson, fingerprintsFor } from '../src/session.ts'
 import { serializeRequest } from '../src/serialize.ts'
 
@@ -27,7 +28,7 @@ const user = (text: string): RequestMessage => ({
   source: { kind: 'user' },
   id: MessageId(`u-${seq++}`),
   content: [{ type: 'text', text }],
-} as unknown as RequestMessage)
+})
 
 // planRequest fingerprints the SERIALIZED system prompt (system + replay
 // preamble), not the raw `system` option. Use the same value as the adapter.
@@ -45,18 +46,19 @@ const assistantWith = (text: string, cliSessionId: string, fingerprints: string[
       systemFingerprint: SYS_FP,
       toolsFingerprint: TOOLS_FP,
       fingerprints,
+      model: 'm',
     } },
   },
   id: MessageId(`a-${seq++}`),
   content: [{ type: 'text', text }],
-} as unknown as RequestMessage)
+})
 
 /** A scripted V2 session: records send/stream/interrupt/close in order. */
 function fakeSession(opts: {
   sessionId: string
   pendingHistory?: boolean
-  history?: unknown[]
-  answer?: unknown[]
+  history?: SdkMessage[]
+  answer?: SdkMessage[]
 }): SessionLike & { calls: string[]; sent: string[] } {
   const calls: string[] = []
   const sent: string[] = []
@@ -74,11 +76,11 @@ function fakeSession(opts: {
     async *stream() {
       calls.push('stream')
       if (pending) {
-        for (const m of opts.history ?? []) yield m as never
+        for (const m of opts.history ?? []) yield m
         pending = false
         return
       }
-      for (const m of opts.answer ?? []) yield m as never
+      for (const m of opts.answer ?? []) yield m
     },
     async interrupt() { calls.push('interrupt') },
     close() { calls.push('close') },
@@ -118,7 +120,7 @@ const answerMessages = (sid: string) => [
 ]
 
 function depsWith(source: SessionSource): AdapterDeps {
-  return { sessionSource: source, rawCatalog: async () => [] }
+  return { sessionSource: source, rawCatalog: async () => [], catalogRows: async () => [] }
 }
 
 async function collect(iterable: AsyncIterable<unknown>): Promise<unknown[]> {
@@ -151,11 +153,9 @@ describe('V2 session adapter', () => {
   })
 
   it('a natural continuation resumes the CLI session and sends only the INCREMENT', async () => {
-    // The first message is inside the CLI session; only the last is new.
-    const first = assistantWith('seen', 'sid-old', [])
-    const history = [first, user('only this is new')]
-    const insideFingerprints = fingerprintsFor([first])
-    ;(first.source as { replayState: { response: { fingerprints: string[] } } }).replayState.response.fingerprints = insideFingerprints
+    // Round 1's user turn is inside the CLI session; only the new user turn is sent.
+    const first = user('already seen')
+    const history = [first, assistantWith('seen', 'sid-old', fingerprintsFor([first])), user('only this is new')]
     const session = fakeSession({ sessionId: 'sid-old', pendingHistory: true, history: [initMessage('sid-old')], answer: answerMessages('sid-old') })
     const source = fakeSource([session])
     const adapter = new CodeBuddyLlmAdapter(CONFIG, undefined, depsWith(source))
@@ -165,13 +165,13 @@ describe('V2 session adapter', () => {
     assert.equal(source.created[0]?.mode, 'resume')
     assert.equal(source.created[0]?.id, 'sid-old')
     assert.equal(session.sent.length, 1)
-    assert.match(session.sent[0] ?? '', /only this is new/)
+    assert.equal(session.sent[0], 'only this is new')
     assert.doesNotMatch(session.sent[0] ?? '', /seen/, 'the old turn must not be re-sent')
   })
 
   it('a resumed session consumes its history replay BEFORE send() and discards it', async () => {
-    const first = assistantWith('seen', 'sid-old', fingerprintsFor([assistantWith('seen', 'sid-old', [])]))
-    const history = [first, user('new')]
+    const first = user('already seen')
+    const history = [first, assistantWith('seen', 'sid-old', fingerprintsFor([first])), user('new')]
     const oldAnswer = { type: 'assistant', message: { content: [{ type: 'text', text: 'OLD ANSWER' }] } }
     const session = fakeSession({
       sessionId: 'sid-old',
@@ -184,7 +184,7 @@ describe('V2 session adapter', () => {
 
     const chunks = await collect(adapter.stream(genOptions(history))) as Array<{ type: string; text?: string }>
 
-    const streamCalls = session.calls.filter(c => c === 'stream')
+    const streamCalls = session.calls.filter((call: string) => call === 'stream')
     assert.equal(streamCalls.length, 2, 'resume must stream once to drain history, once for the answer')
     assert.ok(session.calls.indexOf('stream') < session.calls.indexOf('send'), 'the history stream comes before send()')
     assert.ok(!chunks.some(c => c.text === 'OLD ANSWER'), 'history replay must never reach the harness')
@@ -205,6 +205,21 @@ describe('V2 session adapter', () => {
     })
     assert.ok(session.calls.includes('interrupt'), 'abort must call session.interrupt()')
     assert.ok(session.calls.includes('close'), 'session must be closed on abort')
+  })
+
+  it('surfaces ABORTED when an aborted stream ends without a result', async () => {
+    // An abort drains the CLI stream; its silent end is cancellation, not a
+    // transport truncation.
+    const session = fakeSession({ sessionId: 'sid-abort', answer: [] })
+    const source = fakeSource([session])
+    const adapter = new CodeBuddyLlmAdapter(CONFIG, undefined, depsWith(source))
+    const controller = new AbortController()
+
+    const promise = collect(adapter.stream(genOptions([user('hello')], { signal: controller.signal })))
+    controller.abort()
+
+    await assert.rejects(promise, (error: unknown) => (error as { code?: string })?.code === 'ABORTED')
+    assert.ok(session.calls.includes('close'))
   })
 
   it('publishing a stop finish carries the CLI session id for the next resume', async () => {

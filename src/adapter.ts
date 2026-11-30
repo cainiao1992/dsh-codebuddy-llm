@@ -1,8 +1,8 @@
 /**
  * The CodeBuddy LLM adapter: one harness generation = one CodeBuddy CLI
  * child process driven through the official V2 Session API
- * (`unstable_v2_createSession` / `unstable_v2_resumeSession`). The catalogue
- * probe still uses `query().supportedModels()` — a read-only metadata call.
+ * (`unstable_v2_createSession` / `unstable_v2_resumeSession`, wrapped in
+ * sdk-compat.ts).
  *
  * The CLI is an agent loop while the harness contract is a single model call,
  * so the adapter closes the gap with fixed per-session options: all built-in
@@ -11,6 +11,13 @@
  * through an in-process SDK MCP server (see below), and `maxTurns: 1` — the
  * "Max turns exceeded" ExecutionError that follows an emitted tool call is
  * the normal end of a tool round, not a failure (stream-map.ts).
+ *
+ * Isolation does not trust `tools: []` alone, and it does not trust
+ * `system:init.tools` either: on CLI 2.187.0 that field is the whole built-in
+ * product registry even when no tool is enabled. Init is therefore diagnostic
+ * only; the enforced layer is the runtime tripwire in stream-map.ts (an
+ * actual structured `tool_use` outside `mcp__dsh__*` fails the generation),
+ * with `disallowedTools` added as a CLI-side deny rule (sdk-compat.ts).
  *
  * A resumed V2 session replays its CLI history on the first stream(); that
  * replay is drained and discarded because the harness history is authoritative
@@ -33,8 +40,6 @@
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
 
-import { query, unstable_v2_createSession, unstable_v2_resumeSession } from '@tencent-ai/agent-sdk'
-import type { Options as SdkOptions, Message as SdkMessage, SessionOptions as SdkSessionOptions } from '@tencent-ai/agent-sdk'
 import { LlmAdapter, LlmError, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type {
   GenerateOptions,
@@ -48,24 +53,27 @@ import type {
   ToolSchema,
 } from '@deepseek-ai/dsh-llm'
 
+import { withTimeout } from './async.ts'
+import { createCatalogLoader } from './catalog.ts'
+import type { Catalog, CatalogRow, RawCatalogModel } from './catalog.ts'
 import { resolveCodebuddyPayload } from './cli-payload.ts'
+import { childEnv, resolvePluginConfig } from './config.ts'
+import { builtInToolDenial, createSession, openQuery, resumeSession } from './sdk-compat.ts'
+import type { SdkEffort, SdkMcpServerConfig, SdkSessionOptions, SessionLike } from './sdk-compat.ts'
 import { serializeIncremental, serializeRequest } from './serialize.ts'
 import { planRequest } from './session.ts'
 import type { ReplayResponse } from './session.ts'
-import type { SdkSource } from './stream-map.ts'
 import {
   CLI_EFFORTS,
   EFFORT_IDS,
   EFFORT_NAMES,
   MCP_SERVER_NAME,
   PROVIDER,
-  resolvePluginConfig,
-  withoutCredentialEnv,
   wireToolName,
 } from './shared.ts'
-import type { PluginConfig } from './shared.ts'
-import type { AllEffortId } from './shared.ts'
+import type { AllEffortId, PluginConfig } from './shared.ts'
 import { mapSdkStream } from './stream-map.ts'
+import type { SdkInitInfo } from './stream-map.ts'
 
 /**
  * Returned for every tools/call. Tool execution lives in the harness host;
@@ -85,42 +93,17 @@ const PLACEHOLDER_TEXT =
  */
 const NEUTRAL_SYSTEM_PROMPT = 'You are an AI agent powered by Agent Harness.'
 
-/** One generation's catalogue probe must not outlive this budget. */
-const CATALOG_TIMEOUT_MS = 30_000
+/** A resumed session's history replay must not hold the generation open. */
+const HISTORY_DRAIN_TIMEOUT_MS = 15_000
 
-/** Catalogue cache lifetime. The probe costs a CLI subprocess, so its result is cached; the duration is an implementation detail, not a setting. */
-const CATALOG_TTL_MS = 300_000
+/** The in-process MCP server must not hold the generation's cleanup open. */
+const TOOL_SERVER_CLOSE_TIMEOUT_MS = 5_000
 
-/**
- * The env overlay one CLI child receives, honoring the browser-auth mode.
- *
- * No User-Agent shaping here: every request goes through Agent SDK -> CLI, and
- * the CLI owns its own request headers. The `400 unapproved channel` failure is
- * the CLI's wrapper around a gateway 401 — a configuration error, not a
- * transient rejection. The gateway marks it retryable:false, so backoff cannot
- * clear it; the fix is to set the credentials/region correctly, never to stamp
- * a UA. CODEBUDDY_CUSTOM_HEADERS is the CLI's own env and reaches it untouched.
- */
-function childEnv(config: PluginConfig): Record<string, string> {
-  return config.authMethod === 'browser' ? withoutCredentialEnv(config.env) : config.env
-}
+/** Fields the CLI has no channel for; fail loudly instead of silently degrading. */
+const UNSUPPORTED_OPTION_FIELDS = ['maxTokens', 'temperature', 'stop'] as const
 
-/** Structural shape of the one SDK function this adapter needs; injectable for tests. */
-export type SdkQuery = typeof query
-
-/**
- * The official V2 session, narrowed to the surface the adapter uses.
- * See `lib/session.d.ts` of @tencent-ai/agent-sdk.
- */
-export interface SessionLike {
-  readonly sessionId: string
-  /** SDK method (not a property): true when a resumed session has unread history. */
-  hasPendingHistory(): boolean
-  send(message: string): Promise<void>
-  stream(): AsyncGenerator<SdkMessage, void>
-  interrupt(): Promise<void>
-  close(): void
-}
+/** Failure codes that mean "the CLI run itself went wrong" and are worth a stateless retry. */
+const RESUME_RETRYABLE_CODES = new Set(['SERVER', 'TRANSPORT', 'RATE_LIMIT', 'TIMEOUT', 'STREAM_CLOSED', 'EMPTY_RESPONSE'])
 
 /** Factory of V2 sessions, injectable for tests. */
 export interface SessionSource {
@@ -130,86 +113,63 @@ export interface SessionSource {
 
 /** Default source backed by the SDK's official V2 API. */
 const sdkSessionSource: SessionSource = {
-  create: options => unstable_v2_createSession(options) as unknown as SessionLike,
-  resume: (id, options) => unstable_v2_resumeSession(id, options) as unknown as SessionLike,
+  create: options => createSession(options),
+  resume: (id, options) => resumeSession(id, options),
 }
 
+/** The catalogue probe's fallback roster, injectable for tests. */
+export type CatalogRowSource = (signal: AbortSignal) => Promise<readonly CatalogRow[]>
+
+/** Reads the CLI's own model list, windows included; injectable for tests. */
+export type RawCatalogSource = (config: PluginConfig, signal: AbortSignal) => Promise<readonly RawCatalogModel[]>
+
 export interface AdapterDeps {
-  /** Defaults to the real SDK query; tests inject a scripted fake. */
-  query?: SdkQuery
   /** Defaults to the official V2 session API; tests inject scripted sessions. */
   sessionSource?: SessionSource
   /** Defaults to the CLI session probe; tests inject the raw model list. */
   rawCatalog?: RawCatalogSource
+  /** Defaults to `query().supportedModels()`; tests inject the fallback rows. */
+  catalogRows?: CatalogRowSource
 }
 
 type Logger = { warn?: (format: string, ...args: unknown[]) => void; debug?: (format: string, ...args: unknown[]) => void }
 export type { Logger }
 
-/** One published catalogue entry; the raw SDK shape carries the physical model window. */
-type CatalogEntry = {
-  id?: string
-  value?: string
-  name?: string
-  displayName?: string
-  description?: string
-}
-
-/** A raw catalogue model with the physical input window the CLI reports. */
-type RawCatalogModel = {
-  id?: string
-  maxInputTokens?: number
-  maxAllowedSize?: number
-  supportsImages?: boolean
-  onlyReasoning?: boolean
-  reasoning?: { supportedEfforts?: readonly string[]; defaultEffort?: string; canDisableThinking?: boolean }
-}
-
-/** Reads the CLI's own model list, windows included; injectable for tests. */
-export type RawCatalogSource = (config: PluginConfig) => Promise<readonly RawCatalogModel[]>
-
-/** The catalogue as the harness consumes it: selector rows plus id → window. */
-type Catalog = {
-  models: LlmModelInfo[]
-  windows: ReadonlyMap<string, number>
-  /** Per-model reasoning metadata straight from the CLI catalogue. */
-  reasoning: ReadonlyMap<string, { efforts: readonly string[]; defaultEffort?: string; canDisableThinking?: boolean }>
-  fetchedAt: number
-}
-
 /**
  * Ask the bundled CLI for its model catalogue through the SDK's session API.
  *
- * `query().supportedModels()` projects only value/displayName/description, so
- * a context window is simply not in it. `getAvailableModelsRaw()` returns the
- * same roster with `maxInputTokens` — the per-model physical ceiling the CLI
- * itself enforces — which is the only honest source for the window DSH should
- * advertise. The session is closed before returning; nothing here generates.
+ * `getAvailableModelsRaw()` returns the roster with `maxInputTokens` — the
+ * per-model physical ceiling the CLI itself enforces — and the display text,
+ * which is the only honest source for both the window DSH should advertise
+ * and the selector's rows. The session is closed before returning; nothing
+ * here generates.
  */
-async function readRawCatalogFromCli(config: PluginConfig): Promise<readonly RawCatalogModel[]> {
-  const session = unstable_v2_createSession({
+async function readRawCatalogFromCli(config: PluginConfig, signal: AbortSignal): Promise<readonly RawCatalogModel[]> {
+  const session = createSession({
     cwd: process.cwd(),
     pathToCodebuddyCode: resolveCodebuddyPayload().path,
     env: childEnv(config),
   })
+  const probe = session.getAvailableModelsRaw?.()
+  if (probe === undefined) {
+    session.close()
+    throw new LlmError('codebuddy: the CLI session exposes no raw model catalogue', 'INVALID_CONFIG')
+  }
   try {
-    return await session.getAvailableModelsRaw() as readonly RawCatalogModel[]
+    return await probe
   } finally {
-    try { await session.close?.() } catch { /* already closed */ }
+    try { session.close() } catch { /* already closed */ }
   }
 }
 
-/** Fields the CLI has no channel for; fail loudly instead of silently degrading. */
-const UNSUPPORTED_OPTION_FIELDS = ['maxTokens', 'temperature', 'stop'] as const
-
-/** Failure codes that mean "the CLI run itself went wrong" and are worth a stateless retry. */
-const RESUME_RETRYABLE_CODES = new Set(['SERVER', 'TRANSPORT', 'RATE_LIMIT', 'TIMEOUT', 'STREAM_CLOSED', 'EMPTY_RESPONSE'])
+/** One in-process MCP server plus the handle cleanup needs. */
+type ToolServer = SdkMcpServerConfig & { instance: { close(): Promise<void> } }
 
 /**
  * One MCP server exposing harness tools verbatim, running inside this process.
  * Returned with the instance so the caller can close it when the generation ends.
  */
-function createToolServer(tools: readonly ToolSchema[]): { type: 'sdk'; name: string; instance: Server } {
+function createToolServer(tools: readonly ToolSchema[]): ToolServer {
   const server = new Server(
     { name: MCP_SERVER_NAME, version: '1.0.0' },
     { capabilities: { tools: {} } },
@@ -228,13 +188,11 @@ function createToolServer(tools: readonly ToolSchema[]): { type: 'sdk'; name: st
 }
 
 export class CodeBuddyLlmAdapter extends LlmAdapter {
-  private readonly runQuery: SdkQuery
   private readonly readRawCatalog: RawCatalogSource
   private readonly sessionSource: SessionSource
-  /** Legacy query-driven path, used only by suites that inject `query`. */
-  private readonly useQueryPath: boolean
-  private catalog: Catalog | undefined
-  private catalogPromise: Promise<Catalog> | undefined
+  private readonly catalog: ReturnType<typeof createCatalogLoader>
+  /** Log the init tool registry once per adapter, never per generation. */
+  private loggedInitRegistry = false
 
   constructor(
     private readonly configSource: () => PluginConfig,
@@ -242,13 +200,13 @@ export class CodeBuddyLlmAdapter extends LlmAdapter {
     deps?: AdapterDeps,
   ) {
     super()
-    this.runQuery = deps?.query ?? query
     this.readRawCatalog = deps?.rawCatalog ?? readRawCatalogFromCli
-    // Production always drives the official V2 Session API. A test that injects
-    // `query` (and no sessionSource) keeps the legacy query path so the existing
-    // stream/retry suites stay meaningful without a real CLI.
-    this.useQueryPath = deps?.query !== undefined && deps?.sessionSource === undefined
     this.sessionSource = deps?.sessionSource ?? sdkSessionSource
+    this.catalog = createCatalogLoader({
+      readRaw: signal => this.readRawCatalog(this.configSource(), signal),
+      readRows: deps?.catalogRows ?? (signal => this.probeCatalogRows(signal)),
+      ...(logger === undefined ? {} : { logger }),
+    })
   }
 
   providerInfo(_provider: string): LlmProviderInfo {
@@ -258,18 +216,19 @@ export class CodeBuddyLlmAdapter extends LlmAdapter {
   /**
    * Retry policy for the `codebuddy` route.
    *
-   * Covers transient transport/server faults only. The gateway's 401 — which
-   * the CLI surfaces as `400 unapproved channel` — is a configuration error
-   * (credentials/region/settings) and is marked `retryable: false` by the
-   * gateway itself; no backoff clears it. All requests go through Agent SDK
-   * -> CLI, and the CLI owns its own User-Agent; this adapter never stamps a
-   * UA to work around channel approval. Fix the configuration instead.
+   * Bounded transient retries (5), covering transport/server faults only. The
+   * gateway's 401 — which the CLI surfaces as `400 unapproved channel` — is a
+   * configuration error (credentials/region/settings), classified as
+   * INVALID_CONFIG and deliberately outside this set: no backoff clears it.
+   * All requests go through Agent SDK -> CLI, and the CLI owns its own
+   * User-Agent; this adapter never stamps a UA to work around channel
+   * approval. Fix the configuration instead.
    */
   override providerRetryPolicy(_provider: string): ResolvedRetryPolicy {
     return {
       mode: 'normal',
       maxRetries: 5,
-      retryableCodes: ['EMPTY_RESPONSE', 'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT'],
+      retryableCodes: ['EMPTY_RESPONSE', 'RATE_LIMIT', 'SERVER', 'STREAM_CLOSED', 'TIMEOUT', 'TRANSPORT'],
       initialDelayMs: 2_000,
       maxDelayMs: 20_000,
       jitterRatio: 0.2,
@@ -287,7 +246,7 @@ export class CodeBuddyLlmAdapter extends LlmAdapter {
    * An unknown window stays undeclared rather than inheriting a guess.
    */
   override async resolveModel(_provider: string, model: string, signal?: AbortSignal): Promise<LlmResolvedModelInfo> {
-    const { windows, reasoning } = await this.loadCatalog(signal)
+    const { windows, reasoning } = await this.catalog.load(signal)
     const contextWindow = windows.get(model)
     return {
       provider: PROVIDER,
@@ -299,44 +258,23 @@ export class CodeBuddyLlmAdapter extends LlmAdapter {
   }
 
   override async listModels(_provider: string): Promise<readonly LlmModelInfo[]> {
-    return (await this.loadCatalog()).models
+    return (await this.catalog.load()).models
   }
 
   /**
    * The catalogue's window half, for callers that already hold the rows —
    * model discovery merges both into one reply without probing twice.
    */
-  async describeCatalog(signal?: AbortSignal): Promise<{
-    models: readonly LlmModelInfo[]
-    windows: ReadonlyMap<string, number>
-    reasoning: ReadonlyMap<string, { efforts: readonly string[]; defaultEffort?: string; canDisableThinking?: boolean }>
-  }> {
-    return this.loadCatalog(signal)
+  async describeCatalog(signal?: AbortSignal): Promise<Catalog> {
+    return this.catalog.load(signal)
   }
 
   /**
-   * The CLI's model catalogue, cached for `CATALOG_TTL_MS`.
-   *
-   * One probe yields both halves the harness needs from it — the selector rows
-   * and each model's own window — so they can never disagree about which models
-   * exist.
+   * Drop the cached catalogue and probe again. The settings page's reload
+   * button uses this to bypass the 300 s TTL; automatic reads keep it.
    */
-  private loadCatalog(signal?: AbortSignal): Promise<Catalog> {
-    const cached = this.catalog
-    if (cached !== undefined && Date.now() - cached.fetchedAt < CATALOG_TTL_MS) {
-      return Promise.resolve(cached)
-    }
-    if (this.catalogPromise === undefined) {
-      this.catalogPromise = this.fetchCatalog(signal).then(catalog => {
-        this.catalog = catalog
-        return catalog
-      }).catch(error => {
-        // A failed probe must not poison later refreshes.
-        this.catalogPromise = undefined
-        throw error
-      })
-    }
-    return this.catalogPromise
+  async refreshCatalog(signal?: AbortSignal): Promise<Catalog> {
+    return this.catalog.refresh(signal)
   }
 
   override async prepareCall(provider: string, model: string, signal?: AbortSignal): Promise<PreparedAdapterCall> {
@@ -374,16 +312,20 @@ export class CodeBuddyLlmAdapter extends LlmAdapter {
 
     // A stale CLI session (transcript cleared, version upgraded) must degrade
     // to a fresh request instead of failing the generation — once, not in a
-    // loop, and only for failures the CLI run itself can produce: request
-    // construction errors (INVALID_REQUEST, UNSUPPORTED_OPTION, ...) would
-    // recur identically on the full attempt.
+    // loop, only for failures the CLI run itself can produce, and ONLY while
+    // nothing has been emitted: replaying from zero after the harness already
+    // saw text would duplicate the answer.
+    let emitted = 0
     try {
-      yield* attempt(plan.mode)
+      for await (const chunk of attempt(plan.mode)) {
+        emitted += 1
+        yield chunk
+      }
       return
     } catch (error) {
       const code = error instanceof LlmError ? error.code : undefined
       const retryable = code !== undefined && RESUME_RETRYABLE_CODES.has(code)
-      if (plan.mode !== 'resume' || !retryable) throw error
+      if (plan.mode !== 'resume' || !retryable || emitted > 0) throw error
       this.logger?.warn?.('dsh-codebuddy-llm: resume of CLI session failed, retrying stateless: %s',
         error instanceof Error ? error.message : String(error))
     }
@@ -403,12 +345,16 @@ export class CodeBuddyLlmAdapter extends LlmAdapter {
       replayState?: { response: ReplayResponse }
     },
   ): AsyncIterable<StreamChunk> {
-    if (this.useQueryPath) {
-      yield* this.runOnceQuery(config, options, controller, systemPrompt, run)
-      return
+    let session: SessionLike | undefined
+    /** The interrupt an abort triggered, awaited before the session closes. */
+    let interrupting: Promise<void> | undefined
+    const onAbort = () => {
+      interrupting = session?.interrupt().catch(() => {}) ?? interrupting
+      controller.abort()
     }
-    const onAbort = () => { void session?.interrupt(); controller.abort() }
     options.signal?.addEventListener('abort', onAbort, { once: true })
+    // The signal may have fired between controller creation and this listener.
+    if (options.signal?.aborted === true) controller.abort()
     // Built (and closed) per generation: the SDK transport owns the server
     // connection while the session runs, and MCP Server holds no reusable state.
     const toolServer = options.tools !== undefined && options.tools.length > 0
@@ -417,19 +363,19 @@ export class CodeBuddyLlmAdapter extends LlmAdapter {
     // Resolve (and validate) tool names BEFORE spawning: a collision must fail
     // the request, not burn a CLI run first.
     const resolveToolName = wireNameResolver(options.tools ?? [])
-    let session: SessionLike | undefined
     try {
       const sdkOptions = this.buildSessionOptions(config, options, toolServer)
       session = run.mode === 'resume' && run.resumeSessionId !== undefined
         ? this.sessionSource.resume(run.resumeSessionId, sdkOptions)
         : this.sessionSource.create(sdkOptions)
+      if (controller.signal.aborted) throw new LlmError('codebuddy: generation aborted', 'ABORTED')
 
       // V2 resume sessions replay their whole history on the first stream()
       // BEFORE any send(); the replay carries no isReplay marker, so drain it
       // using hasPendingHistory() as the boundary and discard it. DSH history
       // is authoritative; only the increment is re-sent to the CLI.
       if (session.hasPendingHistory()) {
-        for await (const _history of session.stream()) { /* discard CLI history */ }
+        await drainPendingHistory(session, controller, this.logger)
       }
 
       // The gateway rejects DSH's system prompt in the SDK `systemPrompt`
@@ -445,26 +391,39 @@ export class CodeBuddyLlmAdapter extends LlmAdapter {
         : run.prompt
       await session.send(wirePrompt)
 
-      const cliSessionId = session.sessionId
-      for await (const chunk of mapSdkStream(session.stream() as SdkSource, resolveToolName, {
-        onSessionId: id => { void id }, // sessionId is authoritative from the session object
-      })) {
-        // Only a plain-text round publishes a resumable state: a tool round
-        // leaves the CLI's placeholder tool results inside its transcript.
-        if (chunk.type === 'finish' && chunk.reason.kind === 'stop' && run.replayState !== undefined) {
-          yield {
-            ...chunk,
-            replayState: {
-              response: {
-                ...run.replayState.response,
-                cliSessionId,
-                sessionScope: options.sessionId,
+      /** The init message's own session id, when the CLI reports one. */
+      let initSessionId: string | undefined
+      try {
+        for await (const chunk of mapSdkStream(session.stream(), resolveToolName, {
+          onInit: init => {
+            initSessionId = init.sessionId
+            this.noteInitRegistry(init)
+          },
+        })) {
+          // Only a plain-text round publishes a resumable state: a tool round
+          // leaves the CLI's placeholder tool results inside its transcript.
+          if (chunk.type === 'finish' && chunk.reason.kind === 'stop' && run.replayState !== undefined) {
+            yield {
+              ...chunk,
+              replayState: {
+                response: {
+                  ...run.replayState.response,
+                  cliSessionId: initSessionId ?? session.sessionId,
+                  sessionScope: options.sessionId,
+                },
               },
-            },
-          } as StreamChunk
-          continue
+            } as StreamChunk
+            continue
+          }
+          yield chunk
         }
-        yield chunk
+      } catch (error) {
+        // A stream the adapter's own abort drained can end without a result;
+        // the truncation code must not mask the caller's cancellation.
+        if (controller.signal.aborted && error instanceof LlmError && error.code === 'STREAM_CLOSED') {
+          throw new LlmError('codebuddy: generation aborted', 'ABORTED')
+        }
+        throw error
       }
       // session.stream() drains on abort; surface it explicitly so the
       // runtime records ABORTED instead of a stream that ended without finish.
@@ -473,60 +432,8 @@ export class CodeBuddyLlmAdapter extends LlmAdapter {
       }
     } finally {
       options.signal?.removeEventListener('abort', onAbort)
+      if (interrupting !== undefined) await interrupting
       session?.close()
-      if (toolServer !== undefined) await closeQuietly(toolServer.instance)
-    }
-  }
-
-  /**
-   * Legacy query-driven path, kept for suites that inject `query`. Production
-   * never reaches this method: with no injected query, runOnce uses V2 sessions.
-   */
-  private async *runOnceQuery(
-    config: PluginConfig,
-    options: GenerateOptions,
-    controller: AbortController,
-    systemPrompt: string,
-    run: {
-      mode: 'full' | 'resume'
-      prompt: string
-      resumeSessionId?: string
-      replayState?: { response: ReplayResponse }
-    },
-  ): AsyncIterable<StreamChunk> {
-    const onAbort = () => controller.abort()
-    options.signal?.addEventListener('abort', onAbort, { once: true })
-    const toolServer = options.tools !== undefined && options.tools.length > 0
-      ? createToolServer(options.tools)
-      : undefined
-    const resolveToolName = wireNameResolver(options.tools ?? [])
-    try {
-      const sdkOptions = this.buildOptions(config, options, controller, systemPrompt, run, toolServer)
-      const q = this.runQuery({ prompt: run.prompt, options: sdkOptions })
-      let cliSessionId: string | undefined
-      for await (const chunk of mapSdkStream(q as SdkSource, resolveToolName, {
-        onSessionId: id => { cliSessionId = id },
-      })) {
-        if (chunk.type === 'finish' && chunk.reason.kind === 'stop' && run.replayState !== undefined) {
-          yield {
-            ...chunk,
-            replayState: {
-              response: {
-                ...run.replayState.response,
-                ...(cliSessionId === undefined ? {} : { cliSessionId }),
-                sessionScope: options.sessionId,
-              },
-            },
-          } as StreamChunk
-          continue
-        }
-        yield chunk
-      }
-      if (controller.signal.aborted) {
-        throw new LlmError('codebuddy: generation aborted', 'ABORTED')
-      }
-    } finally {
-      options.signal?.removeEventListener('abort', onAbort)
       if (toolServer !== undefined) await closeQuietly(toolServer.instance)
     }
   }
@@ -535,7 +442,7 @@ export class CodeBuddyLlmAdapter extends LlmAdapter {
   private buildSessionOptions(
     config: PluginConfig,
     options: GenerateOptions,
-    toolServer: { type: 'sdk'; name: string; instance: unknown } | undefined,
+    toolServer: ToolServer | undefined,
   ): SdkSessionOptions {
     const sdkOptions: SdkSessionOptions = {
       model: options.model,
@@ -543,6 +450,10 @@ export class CodeBuddyLlmAdapter extends LlmAdapter {
       includePartialMessages: true,
       permissionMode: 'bypassPermissions',
       tools: [],
+      // Defense in depth: a CLI-side deny rule per known built-in tool. The
+      // authoritative check is the stream-map tripwire — `tools: []` already
+      // keeps them out of the advertised set on the measured CLI versions.
+      ...builtInToolDenial(),
       settingSources: [],
       persistSession: true,
       // The harness instructions ride in the prompt text (see runOnce), not
@@ -550,157 +461,103 @@ export class CodeBuddyLlmAdapter extends LlmAdapter {
       // system field as an unapproved channel (HTTP 400).
       systemPrompt: NEUTRAL_SYSTEM_PROMPT,
       env: childEnv(config),
+      // Always the SDK's own payload: the CLI is an implementation detail of
+      // this adapter registration, never a value a user can point somewhere else.
+      pathToCodebuddyCode: resolveCodebuddyPayload().path,
     }
-    sdkOptions.pathToCodebuddyCode = resolveCodebuddyPayload().path
-    if (toolServer !== undefined) {
-      sdkOptions.mcpServers = { [MCP_SERVER_NAME]: toolServer as never }
-    }
-    const effort = options.reasoningEffort
-    if (effort !== undefined) {
-      if (effort === 'off') sdkOptions.thinking = { type: 'disabled' }
-      else if (CLI_EFFORTS.has(effort)) sdkOptions.effort = effort as 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
-    }
-    return sdkOptions
-  }
-
-  private buildOptions(
-    config: PluginConfig,
-    options: GenerateOptions,
-    controller: AbortController,
-    systemPrompt: string,
-    run: { mode: 'full' | 'resume'; resumeSessionId?: string },
-    toolServer: { type: 'sdk'; name: string; instance: unknown } | undefined,
-  ): SdkOptions {
-    const sdkOptions: SdkOptions = {
-      model: options.model,
-      maxTurns: 1,
-      includePartialMessages: true,
-      // Unattended runs cannot answer permission prompts; a deny here would be
-      // fed back to the model, which then retries past maxTurns (a denial does
-      // not consume a turn). With built-in tools disabled the only callable
-      // tools are our own side-effect-free placeholder handlers, so running
-      // them and letting maxTurns=1 stop the loop is both correct and bounded.
-      permissionMode: 'bypassPermissions',
-      allowDangerouslySkipPermissions: true,
-      tools: [],
-      settingSources: [],
-      // Continuation reads the transcript back across CLI processes, so every
-      // generation persists. See session.ts for the retention trade-off.
-      persistSession: true,
-      systemPrompt,
-      abortController: controller,
-      env: childEnv(config),
-      stderr: data => this.logger?.debug?.('codebuddy stderr: %s', data.trimEnd()),
-    }
-    // Always the SDK's own payload: the CLI is an implementation detail of
-    // this adapter registration, never a value a user can point somewhere else.
-    sdkOptions.pathToCodebuddyCode = resolveCodebuddyPayload().path
     if (toolServer !== undefined) {
       sdkOptions.mcpServers = { [MCP_SERVER_NAME]: toolServer }
     }
+    // assertSupported() already rejected any effort the CLI does not accept.
     const effort = options.reasoningEffort
-    if (effort !== undefined) {
-      if (effort === 'off') sdkOptions.thinking = { type: 'disabled' }
-      else if (CLI_EFFORTS.has(effort)) sdkOptions.effort = effort as 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
-    }
-    if (run.mode === 'resume' && run.resumeSessionId !== undefined) {
-      sdkOptions.resume = run.resumeSessionId
-    }
+    if (effort === 'off') sdkOptions.thinking = { type: 'disabled' }
+    else if (effort !== undefined) sdkOptions.effort = effort as SdkEffort
     return sdkOptions
   }
 
   /**
-   * Read the CLI's model catalogue: selector rows AND each model's own window.
-   *
-   * The rows come from the SDK's projected list (value/displayName/description);
-   * the windows come from the raw list, which is the only place `maxInputTokens`
-   * appears. Both are fetched in one pass so the cache can never hold a row whose
-   * window belongs to a different roster.
+   * Diagnostic only. CLI 2.187.0 reports a permission-filtered product registry
+   * in `system:init.tools`: the `disallowedTools` deny rules narrow it (69 →
+   * 39/40 tools), but it still says nothing about what the execution layer
+   * enabled, so it must never gate a generation. Logged once per adapter
+   * instance rather than once per generation.
    */
-  private async fetchCatalog(signal?: AbortSignal): Promise<Catalog> {
-    const config = this.configSource()
-    const controller = new AbortController()
-    const forwardAbort = () => controller.abort()
-    signal?.addEventListener('abort', forwardAbort, { once: true })
-    // A hung CLI must not hold a model-selection surface open forever.
-    const timer = setTimeout(() => {
-      controller.abort(new Error('catalog probe timed out'))
-    }, CATALOG_TIMEOUT_MS)
-    timer.unref?.()
-    try {
-      const [entries, raw] = await Promise.all([
-        this.probeCatalog(controller),
-        this.readRawCatalog(config).catch(error => {
-          // The window map is an enrichment: losing it degrades context
-          // metadata but must not hide models the CLI can still serve.
-          this.logger?.warn?.('dsh-codebuddy-llm: could not read per-model context windows: %s',
-            error instanceof Error ? error.message : String(error))
-          return [] as readonly RawCatalogModel[]
-        }),
-      ])
-      const windows = new Map<string, number>()
-      const reasoning = new Map<string, { efforts: readonly string[]; defaultEffort?: string; canDisableThinking?: boolean }>()
-      for (const model of raw) {
-        const id = model.id
-        if (id === undefined || id === '') continue
-        const window = model.maxInputTokens
-        if (window !== undefined && Number.isInteger(window) && window > 0) windows.set(id, window)
-        const efforts = Array.isArray(model.reasoning?.supportedEfforts)
-          ? [...model.reasoning.supportedEfforts]
-          : []
-        if (efforts.length === 0 && model.reasoning === undefined) continue
-        reasoning.set(id, {
-          efforts,
-          ...(typeof model.reasoning?.defaultEffort === 'string' ? { defaultEffort: model.reasoning.defaultEffort } : {}),
-          ...(model.reasoning?.canDisableThinking === true ? { canDisableThinking: true } : {}),
-        })
-      }
-      return { models: entries, windows, reasoning, fetchedAt: Date.now() }
-    } finally {
-      clearTimeout(timer)
-      signal?.removeEventListener('abort', forwardAbort)
-    }
+  private noteInitRegistry(init: SdkInitInfo): void {
+    if (this.loggedInitRegistry || init.tools === undefined) return
+    this.loggedInitRegistry = true
+    this.logger?.debug?.(
+      'dsh-codebuddy-llm: the CLI init message lists %d registered tools (permission-filtered registry, not the enabled set)',
+      init.tools.length,
+    )
   }
 
-  /** One cheap CLI run to read the catalogue rows the CLI itself publishes. */
-  private async probeCatalog(controller: AbortController): Promise<LlmModelInfo[]> {
-    const env = childEnv(this.configSource())
-    const q = this.runQuery({
-      prompt: 'Reply with: ok',
-      options: {
-        maxTurns: 1,
-        permissionMode: 'bypassPermissions',
-        allowDangerouslySkipPermissions: true,
-        tools: [],
-        settingSources: [],
-        persistSession: false,
-        pathToCodebuddyCode: resolveCodebuddyPayload().path,
-        env,
-        abortController: controller,
-      },
+  /**
+   * Projected catalogue rows, used only when the raw roster carries no display
+   * text (or the raw probe failed). A read-only metadata query: it breaks at
+   * initialization and releases the CLI without a model call.
+   */
+  private async probeCatalogRows(signal: AbortSignal): Promise<readonly CatalogRow[]> {
+    const config = resolvePluginConfig(this.configSource())
+    const controller = new AbortController()
+    const forward = () => controller.abort()
+    if (signal.aborted) forward()
+    else signal.addEventListener('abort', forward, { once: true })
+    const q = openQuery('Reply with: ok', {
+      maxTurns: 1,
+      permissionMode: 'bypassPermissions',
+      allowDangerouslySkipPermissions: true,
+      tools: [],
+      settingSources: [],
+      persistSession: false,
+      pathToCodebuddyCode: resolveCodebuddyPayload().path,
+      env: childEnv(config),
+      abortController: controller,
     })
     try {
       for await (const message of q) {
         if (message.type === 'system' && message.subtype === 'init') {
-          const models = await q.supportedModels()
-          return models.map((model: CatalogEntry) => ({
-            provider: PROVIDER,
-            id: model.value ?? model.id ?? '',
-            name: model.displayName ?? model.name ?? model.value ?? model.id ?? '',
-            description: model.description,
-          }))
+          return await q.supportedModels()
         }
       }
       throw new LlmError('codebuddy: the CLI stream ended before initialization', 'INVALID_CONFIG')
     } finally {
+      signal.removeEventListener('abort', forward)
       controller.abort()
       if (typeof q.return === 'function') await q.return().catch(() => {})
     }
   }
 }
 
-async function closeQuietly(server: Server): Promise<void> {
-  try { await server.close() } catch { /* the transport may already be gone */ }
+/**
+ * Consume a resumed session's history replay and throw it away. Bounded, so a
+ * hung CLI cannot hold the generation open; aborting interrupts the child.
+ */
+async function drainPendingHistory(session: SessionLike, controller: AbortController, logger?: Logger): Promise<void> {
+  const replay = session.stream()
+  const drain = (async () => {
+    for await (const _message of replay) {
+      if (controller.signal.aborted) break
+    }
+  })()
+  try {
+    await withTimeout(drain, HISTORY_DRAIN_TIMEOUT_MS, 'codebuddy: the CLI history replay did not finish in time')
+  } catch (error) {
+    await session.interrupt().catch(() => {})
+    if (!controller.signal.aborted) {
+      logger?.warn?.('dsh-codebuddy-llm: CLI history replay abandoned: %s',
+        error instanceof Error ? error.message : String(error))
+    }
+    throw error
+  }
+}
+
+async function closeQuietly(server: { close(): Promise<void> }): Promise<void> {
+  try {
+    await withTimeout(server.close(), TOOL_SERVER_CLOSE_TIMEOUT_MS, 'codebuddy: the MCP tool server did not close in time')
+  } catch {
+    // The transport may already be gone, or the close is wedged; neither is
+    // the generation's failure to report.
+  }
 }
 
 /** CLI tiers `--effort` accepts, weakest first; `off` rides `thinking: disabled` instead. */
@@ -757,6 +614,13 @@ function assertSupported(options: GenerateOptions): void {
   if (unsupported.length > 0) {
     throw new LlmError(
       `codebuddy adapter: unsupported request option(s): ${unsupported.join(', ')}`,
+      'UNSUPPORTED_OPTION',
+    )
+  }
+  const effort = options.reasoningEffort
+  if (effort !== undefined && effort !== 'off' && !CLI_EFFORTS.has(effort)) {
+    throw new LlmError(
+      `codebuddy adapter: unsupported reasoning effort "${effort}"; the CLI accepts off, ${[...CLI_EFFORTS].join(', ')}`,
       'UNSUPPORTED_OPTION',
     )
   }

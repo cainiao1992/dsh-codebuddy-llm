@@ -1,9 +1,9 @@
 /**
  * Shared, dependency-free definitions consumed by both the Host half and the
- * browser half of this bundle: the configuration shape and its normalization,
- * plus the deployment regions and credential variables the settings page
- * renders. Everything here is plain data — no SDK import, no Node-only module
- * — so the browser factory can require the same module the Host uses.
+ * browser half of this bundle: the configuration shape, the deployment
+ * regions, and the credential metadata the settings page renders. Everything
+ * here is plain data — no SDK import, no Schemastery, no Node-only module — so
+ * the same metadata can be served to the page over /state.
  *
  * @module dsh-codebuddy-llm/shared
  */
@@ -15,6 +15,48 @@ export const REGION_KEY = 'CODEBUDDY_INTERNET_ENVIRONMENT'
 export const AUTH_ORDER = ['CODEBUDDY_API_KEY', 'CODEBUDDY_BASE_URL', 'CODEBUDDY_AUTH_TOKEN', 'CODEBUDDY_CUSTOM_HEADERS'] as const
 
 export type AuthEnvKey = (typeof AUTH_ORDER)[number]
+
+/** Per-variable wording the settings page renders; served over /state. */
+export const AUTH_META: Readonly<Record<AuthEnvKey, {
+  zh: string
+  en: string
+  zhHint: string
+  enHint: string
+  secret: boolean
+}>> = {
+  CODEBUDDY_API_KEY: {
+    zh: 'API 密钥', en: 'API key',
+    zhHint: '个人开发者最常用的方式；会覆盖 CLI 登录态', enHint: 'The usual choice for individual developers; overrides the CLI sign-in',
+    secret: true,
+  },
+  CODEBUDDY_AUTH_TOKEN: {
+    zh: '平台令牌', en: 'Platform token',
+    zhHint: '优先级最高；已有 OAuth token 时填这里', enHint: 'Highest priority; use an existing OAuth token',
+    secret: true,
+  },
+  CODEBUDDY_BASE_URL: {
+    zh: '企业服务地址', en: 'Service address',
+    zhHint: '企业自定义地址，如 https://your-company.copilot.qq.com',
+    enHint: 'Customer-supplied, e.g. https://your-company.copilot.qq.com',
+    secret: false,
+  },
+  CODEBUDDY_CUSTOM_HEADERS: {
+    zh: '自定义请求头', en: 'Custom headers',
+    zhHint: 'Name: Value，多个用换行分隔', enHint: 'Name: Value, newline-separated',
+    secret: false,
+  },
+}
+
+/**
+ * Credential variable names by role, served over /state so the browser half
+ * can key its logic without carrying copies of the names.
+ */
+export const ENV_KEYS = {
+  apiKey: 'CODEBUDDY_API_KEY',
+  authToken: 'CODEBUDDY_AUTH_TOKEN',
+  baseUrl: 'CODEBUDDY_BASE_URL',
+  customHeaders: 'CODEBUDDY_CUSTOM_HEADERS',
+} as const
 
 /**
  * Deployment regions and the credential variables each one actually needs.
@@ -74,13 +116,11 @@ export const REGIONS: Array<{
   },
 ]
 
-/** Reasoning effort ids this adapter can declare, weakest first. */
+/** Reasoning effort ids this adapter declares as its conservative fallback, weakest first. */
 export const EFFORT_IDS = ['off', 'low', 'medium', 'high'] as const
-export type EffortId = (typeof EFFORT_IDS)[number]
 
 /** Every effort id a model may advertise, weakest first (`EFFORT_IDS` ∪ CLI-only tiers). */
-export const ALL_EFFORT_IDS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const
-export type AllEffortId = (typeof ALL_EFFORT_IDS)[number]
+export type AllEffortId = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 
 /** Human display name per effort id, weakest first. */
 export const EFFORT_NAMES: Readonly<Record<AllEffortId, string>> = {
@@ -116,6 +156,9 @@ export const SETTINGS_NS = 'codebuddy-llm'
 /** MCP server name the bridge registers under; tool names become mcp__dsh__<tool>. */
 export const MCP_SERVER_NAME = 'dsh'
 
+/** Wire-name prefix of every tool the CLI sees from this adapter. */
+export const WIRE_PREFIX = `mcp__${MCP_SERVER_NAME}__`
+
 /** Plugin configuration, exactly as `cordis.yml` / the settings page write it. */
 export interface PluginConfig {
   /** Extra environment variables for the CLI child process. */
@@ -136,28 +179,8 @@ export const CONFIG_DEFAULTS: PluginConfig = {
 /** Credential variables blanked in browser mode (empty string reads as unset). */
 export const CREDENTIAL_ENV_KEYS = ['CODEBUDDY_API_KEY', 'CODEBUDDY_AUTH_TOKEN'] as const
 
-export function withoutCredentialEnv(env: Record<string, string>): Record<string, string> {
-  const filtered = { ...env }
-  for (const key of CREDENTIAL_ENV_KEYS) filtered[key] = ''
-  return filtered
-}
-
-/**
- * Normalize a raw config into a complete one. Values the schema already
- * rejects arrive here only through the settings page's own merge path; the
- * function stays total so the browser half can share it.
- */
-export function resolvePluginConfig(raw: Partial<PluginConfig> | undefined): PluginConfig {
-  const merged = { ...CONFIG_DEFAULTS, ...(raw ?? {}) }
-  return {
-    env: isPlainObject(merged.env) ? { ...merged.env } : { ...CONFIG_DEFAULTS.env },
-    authMethod: merged.authMethod === 'browser' ? 'browser' : 'env',
-  }
-}
-
-function isPlainObject(value: unknown): value is Record<string, string> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
+/** MCP tool-name limit the CLI enforces; longer names are truncated. */
+export const MAX_TOOL_NAME_LENGTH = 64
 
 /**
  * CLI-side tool name sanitizer: MCP names must stay within [a-zA-Z0-9_-], and
@@ -165,12 +188,12 @@ function isPlainObject(value: unknown): value is Record<string, string> {
  * here means the adapter can invert it exactly.
  */
 export function sanitizeToolName(name: string): string {
-  return name.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64) || 'tool'
+  return name.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, MAX_TOOL_NAME_LENGTH) || 'tool'
 }
 
 /** The wire name a DSH tool takes inside the CLI. */
 export function wireToolName(toolName: string): string {
-  return `mcp__${MCP_SERVER_NAME}__${sanitizeToolName(toolName)}`
+  return `${WIRE_PREFIX}${sanitizeToolName(toolName)}`
 }
 
 /** Sentinel the settings page sends back for a secret it must not echo. */

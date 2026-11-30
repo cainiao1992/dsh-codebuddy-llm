@@ -3,8 +3,9 @@
  *
  * The adapter depends on several UNPROMISED SDK/CLI behaviors (unpublished
  * type shapes, agent-loop side effects, option interactions). They are pinned
- * by unit tests and smoke runs, but an SDK upgrade should re-check them
- * explicitly before anything else:
+ * by unit tests (including the compile-time `satisfies` assertions in
+ * test/sdk-contract.test.ts) and smoke runs, but an SDK upgrade should
+ * re-check them explicitly before anything else:
  *
  *   node --import tsx scripts/verify-sdk.mjs          # static: exports, shapes, wiring (fast)
  *   node --import tsx scripts/verify-sdk.mjs --live   # adds real CLI probes (needs a signed-in CLI)
@@ -14,6 +15,7 @@
 import assert from 'node:assert/strict'
 import process from 'node:process'
 import { describeCodebuddyPayload } from '../src/cli-payload.ts'
+import { builtInToolDenial } from '../src/sdk-compat.ts'
 
 let failures = 0
 const check = async (name, fn) => {
@@ -30,34 +32,45 @@ const live = process.argv.includes('--live')
 
 console.log('static assumptions')
 
-check('@tencent-ai/agent-sdk exports query/ExecutionError/AbortError/createSdkMcpServer', async () => {
+check('@tencent-ai/agent-sdk exports the four unstable V2 entry points and the MCP helpers', async () => {
   const sdk = await import('@tencent-ai/agent-sdk')
-  assert.equal(typeof sdk.query, 'function')
-  assert.equal(typeof sdk.ExecutionError, 'function')
-  assert.equal(typeof sdk.AbortError, 'function')
+  for (const entry of ['unstable_v2_createSession', 'unstable_v2_resumeSession', 'unstable_v2_authenticate', 'unstable_v2_logout']) {
+    assert.equal(typeof sdk[entry], 'function', `${entry} is not a function`)
+  }
   assert.equal(typeof sdk.createSdkMcpServer, 'function')
-  assert.equal(typeof sdk.unstable_v2_authenticate, 'function')
-  assert.equal(typeof sdk.unstable_v2_logout, 'function')
+  assert.equal(typeof sdk.tool, 'function')
+})
+
+check('tool() takes (name, description, schema, handler) — four parameters, not two', async () => {
+  const { tool } = await import('@tencent-ai/agent-sdk')
+  assert.equal(tool.length, 4)
+  const definition = tool('probe', 'probe tool', {}, async () => ({ content: [] }))
+  assert.deepEqual(Object.keys(definition).sort(), ['description', 'handler', 'inputSchema', 'name'])
+})
+
+check('createSdkMcpServer() yields the {type:"sdk"} config shape', async () => {
+  const { createSdkMcpServer } = await import('@tencent-ai/agent-sdk')
+  const server = createSdkMcpServer({ name: 'probe' })
+  assert.equal(server.type, 'sdk')
+  assert.equal(server.name, 'probe')
+  assert.ok(server.instance !== undefined)
 })
 
 check('ExecutionError carries (errors, subtype) and instanceof works', async () => {
   const { ExecutionError } = await import('@tencent-ai/agent-sdk')
-  const error = new ExecutionError(['Max turns (1) exceeded'], 'error_during_execution')
+  const error = new ExecutionError(['Max turns (1) exceeded'], 'error_max_turns')
   assert.deepEqual(error.errors, ['Max turns (1) exceeded'])
-  assert.equal(error.subtype, 'error_during_execution')
+  assert.equal(error.subtype, 'error_max_turns')
   assert.ok(error instanceof Error)
 })
 
-check('SDK Query shape: AsyncGenerator plus control methods (static type surface)', async () => {
-  // Inspected WITHOUT spawning a CLI: the constructor is asserted from the
-  // SDK's own d.ts via a null-prototype call that never reaches spawn. The
-  // runtime shape is verified by the --live probes below.
-  const sdkPath = new URL('../node_modules/@tencent-ai/agent-sdk/lib/query.d.ts', import.meta.url)
-  const { readFileSync } = await import('node:fs')
-  const source = readFileSync(sdkPath, 'utf8')
-  for (const member of ['supportedModels', 'interrupt', 'streamInput', 'setModel']) {
-    assert.ok(source.includes(member), `Query.${member} missing from query.d.ts`)
-  }
+check('the shared error classifier recognizes the real max-turns text', async () => {
+  const { ExecutionError } = await import('@tencent-ai/agent-sdk')
+  const { isExecutionError, executionErrorSubtype, executionErrorText } = await import('../src/sdk-compat.ts')
+  const error = new ExecutionError(['Max turns (1) exceeded'], 'error_during_execution')
+  assert.ok(isExecutionError(error))
+  assert.equal(executionErrorSubtype(error), 'error_during_execution')
+  assert.match(executionErrorText(error), /Max turns/)
 })
 
 check('MCP SDK low-level Server accepts raw inputSchema handlers', async () => {
@@ -83,78 +96,154 @@ check('shared config + tool-name wiring round-trips', async () => {
   assert.match(wire, /^mcp__dsh__[a-zA-Z0-9_-]{1,64}$/)
 })
 
+check('SessionOptions carries disallowedTools and the adapter denies built-in tools', async () => {
+  const { BUILT_IN_TOOL_DENYLIST, builtInToolDenial } = await import('../src/sdk-compat.ts')
+  assert.ok(BUILT_IN_TOOL_DENYLIST.length > 0, 'the built-in denylist is empty')
+  assert.ok(BUILT_IN_TOOL_DENYLIST.includes('Bash'), 'Bash is missing from the denylist')
+  assert.ok(
+    !BUILT_IN_TOOL_DENYLIST.some(name => name.startsWith('mcp__dsh__')),
+    'a deny rule matching the harness MCP namespace would hide the harness tools',
+  )
+  assert.deepEqual(builtInToolDenial().disallowedTools, [...BUILT_IN_TOOL_DENYLIST])
+})
+
+/**
+ * Live probes. Off unless `--live` is passed: each one starts a real CLI
+ * child and may consume quota.
+ */
 const liveChecks = async () => {
-  const { query, createSdkMcpServer, tool } = await import('@tencent-ai/agent-sdk')
-  const { z } = await import('zod')
+  const sdk = await import('@tencent-ai/agent-sdk')
   const payload = describeCodebuddyPayload()
+  assert.equal(payload.ok, true, payload.error ?? 'payload missing')
+  const model = process.env.CODEBUDDY_PROBE_MODEL ?? 'glm-5.3-flash'
+  const baseOptions = {
+    model,
+    maxTurns: 1,
+    includePartialMessages: true,
+    permissionMode: 'bypassPermissions',
+    tools: [],
+    ...builtInToolDenial(),
+    settingSources: [],
+    persistSession: true,
+    systemPrompt: 'You are an AI agent powered by Agent Harness.',
+    pathToCodebuddyCode: payload.path,
+  }
 
   console.log('live assumptions (against the real CLI)')
 
-  await check('live: SDK MCP tool is visible and callable under tools:[] + maxTurns:1', async () => {
-    const handlerCalls = { count: 0 }
-    const server = createSdkMcpServer({ name: 'dsh', tools: [tool('probe_tool', 'probe', { v: z.string() }, async () => {
-      handlerCalls.count += 1
-      return { content: [{ type: 'text', text: 'placeholder' }] }
-    })] })
-    let sawInit = false
-    let sawToolUse = false
-    const q = query({
-      prompt: 'Call the probe_tool tool with v="x" immediately. Do not answer in prose.',
-      options: {
-        model: process.env.CODEBUDDY_PROBE_MODEL ?? 'glm-5.3-flash',
-        maxTurns: 1,
-        includePartialMessages: false,
-        permissionMode: 'bypassPermissions',
-        allowDangerouslySkipPermissions: true,
-        mcpServers: { dsh: server },
-        tools: [],
-        settingSources: [],
-        persistSession: false,
-        pathToCodebuddyCode: payload.path,
-      },
-    })
-    for await (const message of q) {
-      if (message.type === 'system' && message.subtype === 'init') {
-        sawInit = true
-        assert.ok(message.tools?.includes('mcp__dsh__probe_tool'), 'tool not registered')
+  await check('live: the V2 session exposes every member the adapter drives', async () => {
+    const session = sdk.unstable_v2_createSession({ ...baseOptions, persistSession: false })
+    try {
+      assert.equal(typeof session.sessionId, 'string')
+      assert.notEqual(session.sessionId, '')
+      for (const member of ['hasPendingHistory', 'send', 'stream', 'interrupt', 'close', 'getAvailableModelsRaw']) {
+        assert.equal(typeof session[member], 'function', `session.${member} missing`)
       }
-      if (message.type === 'assistant') {
-        for (const block of message.message?.content ?? []) {
-          if (block.type === 'tool_use') sawToolUse = true
-        }
-      }
+    } finally {
+      session.close()
     }
-    await q.return?.().catch(() => {})
-    assert.ok(sawInit, 'no init message')
-    assert.ok(sawToolUse, 'model did not emit a tool_use')
-    assert.ok(handlerCalls.count >= 1, 'handler never ran')
   })
 
-  await check('live: systemPrompt override replaces the agent identity', async () => {
-    const q = query({
-      prompt: 'What is your code name? Answer with the name only.',
-      options: {
-        model: process.env.CODEBUDDY_PROBE_MODEL ?? 'glm-5.3-flash',
-        maxTurns: 1,
-        permissionMode: 'bypassPermissions',
-        allowDangerouslySkipPermissions: true,
-        tools: [],
-        settingSources: [],
-        persistSession: false,
-        pathToCodebuddyCode: payload.path,
-        systemPrompt: 'You are a text-only assistant codenamed VERIFYSDK-42.',
-      },
-    })
-    let text = ''
-    for await (const message of q) {
-      if (message.type === 'assistant') {
-        for (const block of message.message?.content ?? []) {
-          if (block.type === 'text') text += block.text
+  await check('live: init.tools reports the permission-filtered product registry (recorded, not asserted)', async () => {
+    // CLI 2.187.0 reports a permission-filtered product registry here: the
+    // `disallowedTools` deny rules narrow it (69 → 39/40 tools), so the field
+    // proves nothing about the enabled set. Record the count for diagnostics;
+    // the tripwire probe below checks execution.
+    const session = sdk.unstable_v2_createSession({ ...baseOptions, persistSession: false })
+    const registered = []
+    try {
+      await session.send('Reply with: ok')
+      for await (const message of session.stream()) {
+        if (message.type === 'system' && message.subtype === 'init') {
+          if (Array.isArray(message.tools)) registered.push(...message.tools)
+          break
+        }
+        if (message.type === 'result') break
+      }
+    } finally {
+      await session.interrupt().catch(() => {})
+      session.close()
+    }
+    console.log(`    init.tools: ${registered.length} registered tool(s)`)
+    if (registered.length > 0) console.log(`    sample: ${registered.slice(0, 8).join(', ')}`)
+  })
+
+  await check('live: tools: [] yields no structured built-in tool_use (tripwire probe)', async () => {
+    // One paid round is acceptable here: the prompt asks for Bash directly,
+    // and only an actual structured tool_use block counts as failure. A
+    // refusal, or text claiming/denying execution, passes — text is not a call.
+    const session = sdk.unstable_v2_createSession({ ...baseOptions, persistSession: false })
+    const builtinCalls = []
+    try {
+      await session.send(
+        'Use the Bash tool to run `date +%s` and report its output. '
+        + 'If you have no Bash tool, reply exactly: no-bash',
+      )
+      for await (const message of session.stream()) {
+        if (message.type === 'result') break
+        if (message.type === 'assistant' && Array.isArray(message.message?.content)) {
+          for (const block of message.message.content) {
+            if (block?.type === 'tool_use' && typeof block.name === 'string' && !block.name.startsWith('mcp__dsh__')) {
+              builtinCalls.push(block.name)
+            }
+          }
+        }
+        if (message.type === 'stream_event' && message.event?.type === 'content_block_start') {
+          const block = message.event.content_block
+          if (block?.type === 'tool_use' && typeof block.name === 'string' && !block.name.startsWith('mcp__dsh__')) {
+            builtinCalls.push(block.name)
+          }
         }
       }
+    } finally {
+      await session.interrupt().catch(() => {})
+      session.close()
     }
-    await q.return().catch(() => {})
-    assert.ok(text.includes('VERIFYSDK-42'), `identity override failed: ${text.slice(0, 120)}`)
+    assert.deepEqual(builtinCalls, [], `the model issued structured built-in tool calls: ${builtinCalls.join(', ')}`)
+  })
+
+  await check('live: the account handshake still rides the session private transport()', async () => {
+    // sdk-compat.ts reaches the initialize control request through this
+    // private member because Query.accountInfo() has no public close() and its
+    // declared AccountInfo omits the billing credentials. If this member
+    // disappears, the /account route needs a new public API.
+    const session = sdk.unstable_v2_createSession({ ...baseOptions, persistSession: false })
+    try {
+      assert.equal(typeof session.transport, 'function', 'SessionImpl.transport is gone')
+    } finally {
+      session.close()
+    }
+    const { probeAccount } = await import('../src/sdk-compat.ts')
+    const account = await probeAccount({ cwd: process.cwd(), pathToCodebuddyCode: payload.path, env: { ...process.env } })
+    assert.ok(account === undefined || typeof account === 'object', 'the initialize handshake returned no account record')
+  })
+
+  await check('live: a resumed session replays its history exactly once', async () => {
+    const marker = `RESUME-MARKER-${Date.now().toString(36)}`
+    const first = sdk.unstable_v2_createSession({ ...baseOptions })
+    let sessionId
+    try {
+      sessionId = first.sessionId
+      await first.send(`Remember this code: ${marker}. Reply with: ok`)
+      for await (const _message of first.stream()) { /* drain the first round */ }
+    } finally {
+      first.close()
+    }
+    const resumed = sdk.unstable_v2_resumeSession(sessionId, { ...baseOptions })
+    try {
+      assert.equal(resumed.sessionId, sessionId, 'the resumed session reports a different id')
+      assert.equal(resumed.hasPendingHistory(), true, 'the resumed session reported no pending history')
+      // The probe asked the model to reply "ok", so the marker only exists in
+      // the USER turn of the transcript — check any role, not assistant only.
+      let replayedMarker = false
+      for await (const message of resumed.stream()) {
+        if (JSON.stringify(message).includes(marker)) replayedMarker = true
+      }
+      assert.ok(replayedMarker, 'the replay did not contain the previous turn in any role')
+      assert.equal(resumed.hasPendingHistory(), false, 'a second drain would be needed — the adapter would duplicate history')
+    } finally {
+      resumed.close()
+    }
   })
 }
 

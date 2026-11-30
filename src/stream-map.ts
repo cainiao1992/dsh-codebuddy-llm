@@ -9,22 +9,28 @@
  * ahead of finish, the Max-turns ExecutionError as the tool-round signal, and
  * the failure-code classification. Fixture shapes come from live runs.
  *
+ * It also owns the execution-layer isolation tripwire: the CLI's `tools: []`
+ * is a request, and its `system:init.tools` is a registry rather than the
+ * enabled set (measured on CLI 2.187.0), so the only authoritative signal is
+ * an actual structured `tool_use` block. A block naming anything outside this
+ * adapter's MCP namespace fails the generation closed.
+ *
  * @module dsh-codebuddy-llm/stream-map
  */
 
-import { AbortError, ExecutionError } from '@tencent-ai/agent-sdk'
 import { LlmError, ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { StreamChunk } from '@deepseek-ai/dsh-llm'
 
-/** Any SDK stream message; typed loosely here, the SDK's own union is additive. */
-export type SdkMessage = {
-  type: string
-  subtype?: string
-  message?: { content?: Array<Record<string, unknown>>; stop_reason?: string | null }
-  event?: Record<string, unknown>
-  usage?: Record<string, unknown>
-  errors?: string[]
-}
+import {
+  executionErrorSubtype,
+  executionErrorText,
+  isAbortError,
+  isExecutionError,
+} from './sdk-compat.ts'
+import type { SdkMessage } from './sdk-compat.ts'
+import { WIRE_PREFIX } from './shared.ts'
+
+export type { SdkMessage }
 
 /**
  * Minimal source contract: the SDK's Query generator, structurally — an async
@@ -37,10 +43,33 @@ export type SdkSource = AsyncIterable<SdkMessage> & {
 /** Unwrap a CLI tool name to its DSH original. */
 export type ToolNameResolver = (name: string) => string
 
+/** What the CLI reported when it initialized one generation. */
+export interface SdkInitInfo {
+  sessionId?: string
+  /**
+   * The CLI's REGISTERED tool list — a product registry, not the enabled set.
+   * CLI 2.187.0 reports all 69 built-ins here even under `tools: []`, so this
+   * is diagnostic only and never gates a generation.
+   */
+  tools?: readonly string[]
+}
+
 /** Observations the adapter collects while the converter walks the stream. */
 export interface StreamMapHooks {
-  /** The CLI session this generation ran in, from the `system:init` message. */
-  onSessionId?: (sessionId: string) => void
+  /** The CLI's `system:init` message: session id plus registry diagnostics. */
+  onInit?: (init: SdkInitInfo) => void
+}
+
+/**
+ * The execution-layer tripwire: a structured `tool_use` for a name outside
+ * this adapter's MCP namespace means a built-in tool was actually invoked,
+ * regardless of what `tools: []` asked for. It throws at the first such
+ * block, before any part of the call is emitted.
+ */
+function assertWiredTool(name: string): void {
+  if (!name.startsWith(WIRE_PREFIX)) {
+    throw new LlmError(`codebuddy: unexpected built-in tool call: ${name}`, 'INVALID_CONFIG')
+  }
 }
 
 interface BlockState {
@@ -51,6 +80,9 @@ interface BlockState {
   name?: string
   text: string
 }
+
+/** The ExecutionError wording the CLI uses for a maxTurns stop. */
+const MAX_TURNS_TEXT = /max\s*turns?.{0,8}exceeded/i
 
 /**
  * Consume one CLI message stream and emit harness chunks.
@@ -93,14 +125,19 @@ export async function* mapSdkStream(
     yield { type: 'finish', reason: mapStopReason(stopReason) }
   }
 
-  // The harness routes errors by stable code, never by provider prose — but
-  // agent-sdk 0.3.x ships no structured error taxonomy (the documented
-  // `errors_info` field is not in the published types), so the provider's
-  // error text is the only signal. Each regex below is pinned by a live-error
-  // fixture in test/stream-map.test.ts; when the CLI rewrites its messages
-  // those tests fail first, instead of every error silently degrading to
-  // SERVER in production.
+  // The harness routes errors by stable code, never by provider prose. The
+  // SDK's `ExecutionError.subtype` is the structured signal, so it decides
+  // first (`error_max_turns` is the normal end of a tool round); provider text
+  // is only the fallback for failures the subtype does not explain. Each
+  // regex below is pinned by a live-error fixture in test/stream-map.test.ts,
+  // so a CLI rewording fails these tests instead of every error silently
+  // degrading to SERVER in production.
   function classifyFailure(text: string): LlmError {
+    // The gateway's 401, wrapped by the CLI as an HTTP-400 unapproved-channel
+    // rejection: a credential/region misconfiguration, never transient.
+    if (/unapproved\s*channel/i.test(text)) {
+      return new LlmError(`codebuddy: ${text}`, 'INVALID_CONFIG', { status: 400 })
+    }
     if (/429|rate\s*limit/i.test(text)) {
       return new LlmError(`codebuddy: ${text}`, 'RATE_LIMIT', { status: 429 })
     }
@@ -110,12 +147,26 @@ export async function* mapSdkStream(
     if (/\bmodel\b.{0,30}(not.{0,10}(found|exist|support|available)|invalid|unknown)|unknown model/i.test(text)) {
       return new LlmError(`codebuddy: ${text}`, 'UNKNOWN_MODEL')
     }
+    // A remaining HTTP 400 is a malformed request or a rejected credential:
+    // repeating it with backoff cannot help.
+    if (/\b400\b/.test(text)) {
+      return new LlmError(`codebuddy: ${text}`, 'INVALID_CONFIG', { status: 400 })
+    }
     return new LlmError(`codebuddy: ${text}`, 'SERVER')
   }
 
-  /** Handle a provider-side failure: a tool round ends normally, anything else throws. */
-  function handleFailure(text: string): Iterable<StreamChunk> {
-    if (sawToolUse) return finishChunks('tool_use')
+  /**
+   * Handle a provider-side failure.
+   *
+   * `error_max_turns` after an emitted tool call is the normal end of a tool
+   * round. Live CLI runs also report it as `error_during_execution` with the
+   * "Max turns … exceeded" text, so that wording is the fallback signal for
+   * the same condition. Every other failure throws, classified by text.
+   */
+  function handleFailure(text: string, subtype?: string): Iterable<StreamChunk> {
+    if (sawToolUse && (subtype === 'error_max_turns' || MAX_TURNS_TEXT.test(text))) {
+      return finishChunks('tool_use')
+    }
     throw classifyFailure(text)
   }
 
@@ -141,6 +192,7 @@ export async function* mapSdkStream(
           blockEmitted = true
           if (type === 'thinking') blocks.set(sdkIndex, { kind: 'reasoning', index, text: '' })
           else if (type === 'tool_use') {
+            assertWiredTool(block.name as string)
             sawToolUse = true
             blocks.set(sdkIndex, { kind: 'tool-call', index, id: block.id as string, name: block.name as string, text: '' })
           } else blocks.set(sdkIndex, { kind: 'text', index, text: '' })
@@ -215,23 +267,24 @@ export async function* mapSdkStream(
           break
         }
         const text = (message.errors ?? [message.subtype]).join('; ')
-        yield* handleFailure(text)
+        yield* handleFailure(text, message.subtype)
         break
       }
       // user / status / task messages: not model output.
       if (message.type === 'system' && message.subtype === 'init') {
-        const sessionId = (message as { session_id?: string }).session_id
-        if (typeof sessionId === 'string' && sessionId !== '' && hooks?.onSessionId !== undefined) {
-          hooks.onSessionId(sessionId)
-        }
+        hooks?.onInit?.({
+          ...(typeof message.session_id === 'string' && message.session_id !== ''
+            ? { sessionId: message.session_id }
+            : {}),
+          ...(Array.isArray(message.tools) ? { tools: message.tools } : {}),
+        })
         continue
       }
     }
   } catch (error) {
-    if (error instanceof ExecutionError) {
-      const text = (error.errors ?? [error.message]).join('; ')
-      for (const chunk of handleFailure(text)) yield chunk
-    } else if (error instanceof AbortError || (error instanceof Error && error.name === 'AbortError')) {
+    if (isExecutionError(error)) {
+      for (const chunk of handleFailure(executionErrorText(error), executionErrorSubtype(error))) yield chunk
+    } else if (isAbortError(error)) {
       throw new LlmError('codebuddy: generation aborted', 'ABORTED')
     } else if (error instanceof LlmError) {
       throw error
@@ -244,6 +297,12 @@ export async function* mapSdkStream(
     if (typeof source.return === 'function') {
       try { await source.return(undefined) } catch { /* already closing */ }
     }
+  }
+
+  // Success is exactly one finish: a source that simply stops (CLI killed,
+  // transport truncated) is an error, never a silent end.
+  if (!finished) {
+    throw new LlmError('codebuddy: stream ended without result', 'STREAM_CLOSED')
   }
 
   /** Emit the generation tail for a success result, including the fallback path. */
@@ -279,6 +338,9 @@ export async function* mapSdkStream(
           yield { type: 'block-start', index, blockType: 'reasoning' } as StreamChunk
           yield { type: 'block-end', index, block: { type: 'reasoning', text: block.thinking as string } } as StreamChunk
         } else if (block.type === 'tool_use') {
+          // Same tripwire as the streaming path: a complete assistant message
+          // carries structured tool_use blocks too.
+          assertWiredTool(block.name as string)
           blockEmitted = true
           const name = resolveToolName(block.name as string)
           const args = JSON.stringify(block.input ?? {})

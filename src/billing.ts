@@ -22,6 +22,9 @@ const PAGE_SIZE = 100
 const MAX_PAGES = 5
 const MAX_RESPONSE_BYTES = 1024 * 1024
 
+/** One balance read must not hold the settings page open indefinitely. */
+const BALANCE_TIMEOUT_MS = 15_000
+
 type RowFormat = 'accounts' | 'resources'
 
 export type BalanceProjection =
@@ -123,7 +126,7 @@ export async function readBalance(
   }
 
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(new Error('timed out')), 15_000)
+  const timer = setTimeout(() => controller.abort(new Error('timed out')), BALANCE_TIMEOUT_MS)
   timer.unref?.()
   const onSignalAbort = () => controller.abort(new Error('cancelled'))
   signal?.addEventListener('abort', onSignalAbort, { once: true })

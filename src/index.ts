@@ -21,12 +21,12 @@
  */
 
 import type { Context } from '@deepseek-ai/cordis'
-import Schema from '@deepseek-ai/schemastery'
 
 import { CodeBuddyLlmAdapter } from './adapter.ts'
 import { describeCodebuddyPayload } from './cli-payload.ts'
+import { Config as ConfigSchema, resolvePluginConfig } from './config.ts'
 import { registerSettingsRoutes } from './settings.ts'
-import { CONFIG_DEFAULTS, PROVIDER, SETTINGS_NS, resolvePluginConfig } from './shared.ts'
+import { PROVIDER, SETTINGS_NS } from './shared.ts'
 import type { PluginConfig } from './shared.ts'
 
 export const name = 'dsh-codebuddy-llm'
@@ -34,14 +34,31 @@ export const inject = ['llm']
 
 export type Config = PluginConfig
 
-export const Config: Schema<PluginConfig> = Schema.object({
-  env: Schema.dict(Schema.string())
-    .description('Environment variables for the CLI child process, e.g. CODEBUDDY_API_KEY, CODEBUDDY_INTERNET_ENVIRONMENT.')
-    .default(CONFIG_DEFAULTS.env),
-  authMethod: Schema.union(['env', 'browser'])
-    .description('How the CLI child obtains credentials: env passes the stored variables through, browser blanks them so the CLI uses the token cached by its interactive sign-in.')
-    .default(CONFIG_DEFAULTS.authMethod),
-})
+export const Config = ConfigSchema
+
+/** One Loader entry: the profile row this plugin's settings are written to. */
+interface LoaderEntry {
+  options?: { id?: unknown }
+}
+
+/** The `configEditor` host service, when the profile mounts one. */
+interface ConfigEditor {
+  edit?: (entry: LoaderEntry, edit: () => PluginConfig) => Promise<void>
+}
+
+/** The host context with the `webServer` service mounted (not declared by a package here). */
+type WebHost = Context & {
+  effect: (factory: () => unknown, label?: string) => unknown
+  webServer: { register: (route: Record<string, unknown>) => unknown }
+}
+
+function loaderEntry(ctx: Context): LoaderEntry | undefined {
+  return (ctx.fiber as typeof ctx.fiber & { entry?: LoaderEntry }).entry
+}
+
+function configEditor(ctx: Context): ConfigEditor | undefined {
+  return (ctx as Context & { get?: (name: string) => unknown }).get?.('configEditor') as ConfigEditor | undefined
+}
 
 export function apply(ctx: Context, config: PluginConfig): void {
   let current = resolvePluginConfig(config)
@@ -57,8 +74,7 @@ export function apply(ctx: Context, config: PluginConfig): void {
   // only by hand-writing cordis.yml — the defect this registration fixes.
   // A Loader entry id keys both the settings section and this directory entry;
   // the constant only covers a host that mounted the plugin without one.
-  const host = ctx as unknown as { fiber?: { entry?: { options?: { id?: unknown } } } }
-  const entryId = host.fiber?.entry?.options?.id
+  const entryId = loaderEntry(ctx)?.options?.id
   const settingsNs = typeof entryId === 'string' && entryId !== '' ? entryId : SETTINGS_NS
 
   ctx.llm.registerConfigurableProviders([{
@@ -91,24 +107,27 @@ export function apply(ctx: Context, config: PluginConfig): void {
 
   // Optional settings surface; the adapter works without a web host.
   // `webServer` comes from the host-webserver service, not plain Context.
-  ctx.inject(['webServer'], webCtx => registerSettingsRoutes(webCtx as unknown as Parameters<typeof registerSettingsRoutes>[0], {
-    current: () => current,
-    setCurrent,
-    adapter,
-    persist: async (nextConfig: PluginConfig) => {
-      // The loader entry owns this plugin's profile row; `configEditor` is a
-      // host service reached only when it is actually mounted.
-      const entry = host.fiber?.entry
-      const editor = (ctx as unknown as { get?: (name: string) => unknown }).get?.('configEditor') as {
-        edit?: (entry: unknown, edit: () => PluginConfig) => Promise<void>
-      } | undefined
-      if (entry === undefined || editor?.edit === undefined) {
-        throw new Error('this profile cannot save plugin configuration')
-      }
-      let written: PluginConfig = nextConfig
-      await editor.edit(entry, () => written)
-      return resolvePluginConfig(written)
+  // Every route (and the login flow) is registered through an effect owned by
+  // this plugin, so unloading disposes all of them.
+  ctx.inject(['webServer'], webCtx => registerSettingsRoutes(
+    webCtx as WebHost,
+    {
+      current: () => current,
+      setCurrent,
+      adapter,
+      // `configEditor` is a host service reached only when it is mounted; the
+      // page learns whether saving is possible from /state's `canSave`.
+      canPersist: () => loaderEntry(ctx) !== undefined && typeof configEditor(ctx)?.edit === 'function',
+      persist: async (nextConfig: PluginConfig) => {
+        const entry = loaderEntry(ctx)
+        const editor = configEditor(ctx)
+        if (entry === undefined || editor?.edit === undefined) {
+          throw new Error('this profile cannot save plugin configuration')
+        }
+        await editor.edit(entry, () => nextConfig)
+        return resolvePluginConfig(nextConfig)
+      },
+      logger: ctx.logger,
     },
-    logger: ctx.logger,
-  }))
+  ))
 }

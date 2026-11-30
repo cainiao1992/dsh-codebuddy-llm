@@ -63,6 +63,15 @@ const stateBody = {
     },
   ],
   regionKey: 'CODEBUDDY_INTERNET_ENVIRONMENT',
+  // Credential metadata is served by the Host; the page keeps no copy.
+  authOrder: ['CODEBUDDY_API_KEY', 'CODEBUDDY_BASE_URL', 'CODEBUDDY_AUTH_TOKEN', 'CODEBUDDY_CUSTOM_HEADERS'],
+  authMeta: {
+    CODEBUDDY_API_KEY: { zh: 'API 密钥', en: 'API key', zhHint: 'h', enHint: 'h', secret: true },
+    CODEBUDDY_AUTH_TOKEN: { zh: '平台令牌', en: 'Platform token', zhHint: 'h', enHint: 'h', secret: true },
+    CODEBUDDY_BASE_URL: { zh: '企业服务地址', en: 'Service address', zhHint: 'h', enHint: 'h', secret: false },
+    CODEBUDDY_CUSTOM_HEADERS: { zh: '自定义请求头', en: 'Custom headers', zhHint: 'h', enHint: 'h', secret: false },
+  },
+  canSave: true,
 }
 
 test('settings page renders through loading, data, browser-auth and error states', async () => {
@@ -101,6 +110,14 @@ test('settings page renders through loading, data, browser-auth and error states
   const brokenBody = structuredClone(stateBody)
   brokenBody.cli = { ok: false, error: 'payload missing' }
   globalThis.fetch = async () => ({ ok: true, text: async () => JSON.stringify(brokenBody) })
+  reset()
+  renderNode(react, reset, page())
+
+  // 5. A profile without a config editor: the page must degrade explicitly
+  //    (Save disabled + hint) instead of offering a write that cannot land.
+  const readOnlyBody = structuredClone(stateBody)
+  readOnlyBody.canSave = false
+  globalThis.fetch = async () => ({ ok: true, text: async () => JSON.stringify(readOnlyBody) })
   reset()
   renderNode(react, reset, page())
 })

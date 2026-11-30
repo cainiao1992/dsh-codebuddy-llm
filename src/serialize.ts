@@ -38,7 +38,35 @@ export interface SerializedRequest {
   prompt: string
 }
 
-/** Join text blocks in content order with a blank line. */
+/** Marker tags the history grammar gives meaning to. */
+const MARKER_TAGS = [
+  'conversation_history',
+  'system_instructions',
+  'user',
+  'assistant',
+  'developer',
+  'tool_call',
+  'tool_result',
+] as const
+
+/**
+ * A `<` that opens or closes one of the markers above. Only that single
+ * character is escaped, so ordinary prose, comparisons and unrelated HTML-ish
+ * text stay untouched while content can no longer fabricate a role boundary.
+ */
+const MARKER_OPENING = new RegExp(`<(?=/?(?:${MARKER_TAGS.join('|')})(?=[\\s>/]))`, 'g')
+
+/** Neutralize marker syntax inside model-visible content (never the system prompt). */
+function escapeMarkers(text: string): string {
+  return text.replace(MARKER_OPENING, '&lt;')
+}
+
+/** Join text blocks in content order with a blank line, as history content. */
+function joinContentText(blocks: readonly ContentBlock[]): string {
+  return escapeMarkers(blocks.filter(block => block.type === 'text').map(block => block.text).join('\n\n'))
+}
+
+/** Join text blocks for the system prompt, where marker escaping must not apply. */
 function joinText(blocks: readonly ContentBlock[]): string {
   return blocks.filter(block => block.type === 'text').map(block => block.text).join('\n\n')
 }
@@ -55,10 +83,11 @@ function renderAssistant(blocks: readonly ContentBlock[]): string {
   }
   for (const block of blocks) {
     if (block.type === 'text') {
-      texts.push(block.text)
+      texts.push(escapeMarkers(block.text))
     } else if (block.type === 'tool-call') {
       flush()
-      parts.push(`<tool_call id="${block.id}" name="${block.name}">\n${block.arguments}\n</tool_call>`)
+      const args = escapeMarkers(block.arguments)
+      parts.push(`<tool_call id="${block.id}" name="${block.name}">\n${args}\n</tool_call>`)
     }
     // reasoning blocks stay out of the history: thinking is an intermediate
     // product, and cross-round continuity does not need it.
@@ -71,17 +100,17 @@ function renderAssistant(blocks: readonly ContentBlock[]): string {
 function renderHistoryMessage(message: RequestMessage): string | undefined {
   switch (message.role) {
     case 'user':
-      return wrap('user', joinText(message.content))
+      return wrap('user', joinContentText(message.content))
     case 'assistant':
       return wrap('assistant', renderAssistant(message.content))
     case 'developer': {
       // tool-addition/removal bookkeeping is noise here: every request
       // declares the complete current tool list through the MCP server.
-      const text = joinText(message.content)
+      const text = joinContentText(message.content)
       return text === '' ? undefined : wrap('developer', text)
     }
     case 'tool': {
-      const text = joinText(message.content)
+      const text = joinContentText(message.content)
       if (text === '') return undefined
       return `<tool_result call_id="${message.toolCallId}" is_error="${message.isError === true}">\n${text}\n</tool_result>`
     }
@@ -103,7 +132,7 @@ const TAIL_ROLES = new Set(['user', 'tool'])
  * so the model reads it as "the answer to my last call".
  */
 function renderTail(message: RequestMessage): string | undefined {
-  const text = joinText(message.content)
+  const text = joinContentText(message.content)
   if (text === '') return undefined
   if (message.role === 'tool') {
     return `<tool_result call_id="${message.toolCallId}" is_error="${message.isError === true}">\n${text}\n</tool_result>`

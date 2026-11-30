@@ -123,10 +123,12 @@ if (mode === 'text') {
   const controller = new AbortController()
   const run = adapter.stream({ ...options, signal: controller.signal })
   let seen = 0
+  let abortAnnounced = false
   try {
     for await (const chunk of run) {
       seen += chunk.type === 'text-delta' ? 1 : 0
-      if (seen >= 5) {
+      if (seen >= 5 && !abortAnnounced) {
+        abortAnnounced = true
         controller.abort(new Error('smoke abort'))
         console.log('\n[abort requested after 5 deltas]')
       }

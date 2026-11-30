@@ -24,35 +24,8 @@ window.__ModuleLoader__.load({
     /** Route prefix shared with the Host half. */
     const BASE = '/dsh-codebuddy-llm'
 
-    /** Sentinel the Host substitutes for secret values it withholds. */
-    const MASK = '__MASKED__'
-
-    /** Credential variables in display order (sibling-bundle wording, bilingual). */
-    const AUTH_ORDER = ['CODEBUDDY_API_KEY', 'CODEBUDDY_BASE_URL', 'CODEBUDDY_AUTH_TOKEN', 'CODEBUDDY_CUSTOM_HEADERS']
-
-    const AUTH_META = {
-      CODEBUDDY_API_KEY: {
-        zh: 'API 密钥', en: 'API key',
-        zhHint: '个人开发者最常用的方式；会覆盖 CLI 登录态', enHint: 'The usual choice for individual developers; overrides the CLI sign-in',
-        secret: true,
-      },
-      CODEBUDDY_AUTH_TOKEN: {
-        zh: '平台令牌', en: 'Platform token',
-        zhHint: '优先级最高；已有 OAuth token 时填这里', enHint: 'Highest priority; use an existing OAuth token',
-        secret: true,
-      },
-      CODEBUDDY_BASE_URL: {
-        zh: '企业服务地址', en: 'Service address',
-        zhHint: '企业自定义地址，如 https://your-company.copilot.qq.com',
-        enHint: 'Customer-supplied, e.g. https://your-company.copilot.qq.com',
-        secret: false,
-      },
-      CODEBUDDY_CUSTOM_HEADERS: {
-        zh: '自定义请求头', en: 'Custom headers',
-        zhHint: 'Name: Value，多个用换行分隔', enHint: 'Name: Value, newline-separated',
-        secret: false,
-      },
-    }
+    // Credential metadata (order, wording, secret-ness) is served by the Host
+    // under /state as `authOrder` / `authMeta` — the Host owns that list.
 
     /* ---- 1. copy ------------------------------------------------------- */
 
@@ -95,6 +68,7 @@ window.__ModuleLoader__.load({
         modelsLoading: 'Reading the model catalogue…',
         modelsEmpty: 'No models found; the CLI sign-in may be missing.',
         save: 'Save',
+        saveUnavailable: 'This profile cannot save plugin settings; edit cordis.yml instead.',
         saving: 'Saving…',
         saved: 'Saved',
         loading: 'Loading…',
@@ -137,6 +111,7 @@ window.__ModuleLoader__.load({
         modelsLoading: '正在读取模型目录…',
         modelsEmpty: '未发现模型；可能缺少 CLI 登录态。',
         save: '保存',
+        saveUnavailable: '当前 profile 不能保存插件配置；请改用 cordis.yml。',
         saving: '保存中…',
         saved: '已保存',
         loading: '加载中…',
@@ -292,25 +267,46 @@ window.__ModuleLoader__.load({
     function useBrowserLogin(onDone) {
       const [status, setStatus] = useState({ state: 'idle' })
       const timer = useRef(undefined)
+      const mounted = useRef(true)
 
-      useEffect(() => () => { if (timer.current !== undefined) clearInterval(timer.current) }, [])
+      const stopPolling = () => {
+        if (timer.current !== undefined) {
+          clearInterval(timer.current)
+          timer.current = undefined
+        }
+      }
+
+      useEffect(() => {
+        // Re-assert on (re)mount: a StrictMode double-invoke or a remount must
+        // not leave the flag false after the cleanup ran once.
+        mounted.current = true
+        return () => { mounted.current = false; stopPolling() }
+      }, [])
 
       const start = useCallback(async () => {
+        let first
         try {
-          const first = await jsonFetch('/login', { method: 'POST' })
-          setStatus(first)
+          first = await jsonFetch('/login', { method: 'POST' })
         } catch {
           // Another flow may be running (409): adopt its current state.
-          jsonFetch('/login/state').then(setStatus).catch(() => {})
+          const current = await jsonFetch('/login/state').catch(() => undefined)
+          if (mounted.current && current !== undefined) setStatus(current)
           return
         }
+        // The page may have unmounted while the POST was in flight: starting
+        // an interval then would outlive the component (the cleanup already
+        // ran) and keep polling forever.
+        if (!mounted.current) return
+        setStatus(first)
+        stopPolling()
         timer.current = setInterval(async () => {
+          if (!mounted.current) { stopPolling(); return }
           try {
             const state = await jsonFetch('/login/state')
+            if (!mounted.current) { stopPolling(); return }
             setStatus(state)
             if (state.state !== 'starting' && state.state !== 'awaiting') {
-              clearInterval(timer.current)
-              timer.current = undefined
+              stopPolling()
               onDone?.()
             }
           } catch {
@@ -322,9 +318,9 @@ window.__ModuleLoader__.load({
       const logout = useCallback(async () => {
         try {
           await jsonFetch('/logout', { method: 'POST' })
-          setStatus({ state: 'idle' })
+          if (mounted.current) setStatus({ state: 'idle' })
         } catch (error) {
-          setStatus({ state: 'error', error: error.message })
+          if (mounted.current) setStatus({ state: 'error', error: error.message })
         }
         onDone?.()
       }, [onDone])
@@ -356,10 +352,10 @@ window.__ModuleLoader__.load({
 
       useEffect(() => { void reloadState() }, [reloadState])
 
-      const loadModels = useCallback(async () => {
+      const loadModels = useCallback(async (refresh = false) => {
         setModels(prev => ({ ...prev, loading: true }))
         try {
-          const body = await jsonFetch('/models', { method: 'POST' })
+          const body = await jsonFetch('/models', { method: 'POST', body: JSON.stringify({ refresh: refresh === true }) })
           setModels({ models: body.models ?? [], loading: false })
         } catch (error) {
           setModels({ models: [], loading: false })
@@ -423,6 +419,12 @@ window.__ModuleLoader__.load({
         return { ...prev, env }
       })
 
+      // Credential metadata comes from the Host, which also renders it in the
+      // env section below; the page carries no copy of the list.
+      const authOrder = state?.authOrder ?? []
+      const authMeta = state?.authMeta ?? {}
+      const canSave = state?.canSave !== false
+
       const save = useCallback(async () => {
         // A region's required credentials must be present before the patch is
         // submitted; the mask sentinel counts as "still set" (unchanged).
@@ -431,7 +433,7 @@ window.__ModuleLoader__.load({
           .filter(key => form.env[key] === undefined || form.env[key] === '')
         if (missing.length > 0) {
           const labels = missing.map(key => {
-            const meta = AUTH_META[key]
+            const meta = authMeta[key]
             return meta ? (zh ? meta.zh : meta.en) : key
           })
           setStatus({ kind: 'error', message: t.regionMissing.replace('{keys}', labels.join(', ')) })
@@ -444,19 +446,19 @@ window.__ModuleLoader__.load({
           setForm({ ...body.settings })
           setStatus({ kind: 'saved' })
         } catch (error) { setStatus({ kind: 'error', message: error.message }) }
-      }, [form, state, t, zh])
+      }, [form, state, t, zh, authMeta])
 
       if (form === null || state === null) {
         return h('div', { style: S.page },
           h('div', { style: S.hint }, status.kind === 'error' ? status.message : t.loading))
       }
 
-      const storedCredentials = ['CODEBUDDY_API_KEY', 'CODEBUDDY_AUTH_TOKEN'].some(key => form.env[key])
+      const storedCredentials = [state.envKeys.apiKey, state.envKeys.authToken].some(key => form.env[key])
       const region = (state.regions ?? []).find(r => r.value === (form.env[state.regionKey] ?? '')) ?? { required: [], optional: [], keysUrl: null }
-      const shownAuthKeys = AUTH_ORDER.filter(key =>
-        region.required.includes(key) || region.optional.includes(key) || key === 'CODEBUDDY_CUSTOM_HEADERS')
+      const shownAuthKeys = authOrder.filter(key =>
+        region.required.includes(key) || region.optional.includes(key) || key === state.envKeys.customHeaders)
       const customKeys = Object.keys(form.env)
-        .filter(k => k !== state.regionKey && !AUTH_ORDER.includes(k)).sort()
+        .filter(k => k !== state.regionKey && !authOrder.includes(k)).sort()
       const addKey = () => {
         const key = newKey.trim()
         if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
@@ -503,7 +505,7 @@ window.__ModuleLoader__.load({
                 ),
         ),
 
-        h(Section, { title: t.authTitle, hint: region.required?.includes('CODEBUDDY_BASE_URL') === true ? t.authHintEndpoint : t.authHint },
+        h(Section, { title: t.authTitle, hint: region.required?.includes(state.envKeys.baseUrl) === true ? t.authHintEndpoint : t.authHint },
           h('div', { style: S.panel },
             // Region first: it decides which service the credentials below are
             // talking to, and the CLI reads it as an ordinary environment
@@ -529,12 +531,12 @@ window.__ModuleLoader__.load({
               ...shownAuthKeys.map(key => [
                 h('div', { key: `${key}-d`, style: S.divider }),
                 h(Row, { key,
-                  label: (() => { const meta = AUTH_META[key]; return meta ? (zh ? meta.zh : meta.en) : key })(),
-                  hint: (() => { const meta = AUTH_META[key]; return meta ? (zh ? meta.zhHint : meta.enHint) : undefined })(),
+                  label: (() => { const meta = authMeta[key]; return meta ? (zh ? meta.zh : meta.en) : key })(),
+                  hint: (() => { const meta = authMeta[key]; return meta ? (zh ? meta.zhHint : meta.enHint) : undefined })(),
                   required: region.required.includes(key) },
                   h('input', {
                     style: inputStyle,
-                    type: (AUTH_META[key]?.secret === true) ? 'password' : 'text',
+                    type: (authMeta[key]?.secret === true) ? 'password' : 'text',
                     spellCheck: false, autoComplete: 'off', placeholder: '—',
                     value: form.env[key] ?? '',
                     onChange: e => setEnv(key, e.target.value),
@@ -580,7 +582,7 @@ window.__ModuleLoader__.load({
         h(Section, { title: t.modelsTitle, hint: t.modelsHint },
           h('div', { style: S.panel },
             h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', padding: '6px 0' } },
-              h('button', { style: S.btnSmall, onClick: loadModels, disabled: models.loading }, t.modelsReload),
+              h('button', { style: S.btnSmall, onClick: () => loadModels(true), disabled: models.loading }, t.modelsReload),
               models.loading ? h('span', { style: S.hint }, t.modelsLoading) : null),
             models.models.length === 0 && !models.loading
               ? h('div', { style: { ...S.hint, padding: '2px 0 8px' } }, t.modelsEmpty)
@@ -594,8 +596,9 @@ window.__ModuleLoader__.load({
         ),
 
         h('div', { style: S.footer },
-          h('button', { style: S.btn(true), onClick: save, disabled: status.kind === 'saving' },
+          h('button', { style: S.btn(true), onClick: save, disabled: status.kind === 'saving' || !canSave },
             status.kind === 'saving' ? t.saving : t.save),
+          !canSave ? h('span', { style: S.hint }, t.saveUnavailable) : null,
           status.kind === 'saved' ? h('span', { style: S.status(true) },
             h('span', { style: S.dot(true) }), t.saved) : null,
           status.kind === 'error' ? h('span', { style: S.error }, status.message) : null,

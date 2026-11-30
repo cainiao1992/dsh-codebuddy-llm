@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.3'
+          cache: npm
+      - run: npm ci
+      # npm ci only checks version ranges; keep the lockfile's root spec/version
+      # identical to package.json so the next `npm install` cannot rewrite it.
+      - run: npm install --package-lock-only --ignore-scripts && git diff --exit-code package-lock.json
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run verify-sdk
+      - run: npm run build

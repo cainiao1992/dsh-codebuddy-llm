@@ -1,6 +1,7 @@
 /**
- * Build the Host half into lib/ as standard ESM. The browser half is a
- * hand-written lazy-CJS factory (client/index.js) and is shipped as-is.
+ * Build the Host half into lib/ as standard ESM. The browser half is the
+ * hand-written lazy-CJS factory at the package root (client.js) and is
+ * shipped as-is.
  */
 import { defineConfig } from 'tsdown'
 

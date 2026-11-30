@@ -128,13 +128,44 @@ describe('mapSdkStream', () => {
 
   it('unwraps the mcp__dsh__ prefix in the emitted block name', async () => {
     const chunks = await collect([
-      streamEvent({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'c1', name: 'mcp__dsh__read_file', input: {} } }),
+      streamEvent({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'c1', name: 'mcp__dsh__bash', input: {} } }),
       blockStop(0),
       messageDelta('tool_use', { input_tokens: 1, output_tokens: 1 }),
       result('success'),
     ])
     const end = chunks.find(chunk => chunk.type === 'block-end') as { block: { name: string } }
-    assert.equal(end.block.name, 'read_file')
+    assert.equal(end.block.name, 'bash')
+  })
+
+  it('throws INVALID_CONFIG at the first structured built-in tool_use', async () => {
+    // `tools: []` is a request and init.tools is a product registry, so an
+    // actual built-in call is the only reliable signal — and it must fail
+    // closed before any part of the call reaches the harness.
+    await assert.rejects(
+      collect([
+        textStart(0),
+        textDelta(0, 'running'),
+        blockStop(0),
+        streamEvent({ type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: 'c1', name: 'Bash', input: {} } }),
+      ]),
+      (error: any) => {
+        assert.equal(error.code, 'INVALID_CONFIG')
+        assert.match(error.message, /unexpected built-in tool call: Bash/)
+        return true
+      },
+    )
+  })
+
+  it('applies the same tripwire to tool_use blocks rebuilt from assistant messages', async () => {
+    // The no-stream-event fallback path carries complete assistant content;
+    // a built-in tool_use there is just as real as a streamed one.
+    await assert.rejects(
+      collect([
+        assistant([{ type: 'tool_use', id: 'c1', name: 'Write', input: { file_path: '/tmp/x' } }], 'tool_use'),
+        result('success'),
+      ]),
+      (error: any) => error.code === 'INVALID_CONFIG' && /unexpected built-in tool call: Write/.test(error.message),
+    )
   })
 
   it('classifies a 429 execution error as RATE_LIMIT with the status attached', async () => {
@@ -158,6 +189,25 @@ describe('mapSdkStream', () => {
     await assert.rejects(collect([result('success')]), (error: any) => error.code === 'EMPTY_RESPONSE')
   })
 
+  it('throws STREAM_CLOSED when the source ends without a result', async () => {
+    const chunks: StreamChunk[] = []
+    await assert.rejects(
+      (async () => {
+        for await (const chunk of mapSdkStream((async function* () {
+          yield textStart(0)
+          yield textDelta(0, 'partial')
+          yield blockStop(0)
+        })(), resolveName)) chunks.push(chunk)
+      })(),
+      (error: any) => error.code === 'STREAM_CLOSED' && /without result/.test(error.message),
+    )
+    assert.ok(!chunks.some(chunk => chunk.type === 'finish'), 'a truncated stream must not fabricate a finish')
+  })
+
+  it('throws STREAM_CLOSED for an empty source as well', async () => {
+    await assert.rejects(collect([]), (error: any) => error.code === 'STREAM_CLOSED')
+  })
+
   it('throws SERVER for a non-429 execution error without tool use', async () => {
     await assert.rejects(
       collect([], () => { throw new ExecutionError(['connection reset'], 'error_during_execution') }),
@@ -167,7 +217,7 @@ describe('mapSdkStream', () => {
 
   it('treats an error_max_turns result with emitted tool use as a normal tool-calls finish', async () => {
     const chunks = await collect([
-      streamEvent({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'c1', name: 'bash', input: {} } }),
+      streamEvent({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'c1', name: 'mcp__dsh__bash', input: {} } }),
       blockStop(0),
       messageDelta('tool_use'),
       result('error_max_turns'),
@@ -242,11 +292,11 @@ describe('mapSdkStream', () => {
     // CLI's agent-loop bookkeeping emits another message_delta(end_turn). The
     // round must still finish as tool-calls even when the result is success.
     const chunks = await collect([
-      streamEvent({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'c1', name: 'bash', input: {} } }),
+      streamEvent({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'c1', name: 'mcp__dsh__bash', input: {} } }),
       blockStop(0),
       messageDelta('tool_use', { input_tokens: 10, output_tokens: 2 }),
       messageDelta('end_turn'),
-      assistant([{ type: 'tool_use', id: 'c1', name: 'bash', input: {} }], 'tool_use'),
+      assistant([{ type: 'tool_use', id: 'c1', name: 'mcp__dsh__bash', input: {} }], 'tool_use'),
       result('success'),
     ])
     assert.deepEqual(chunks.at(-1), { type: 'finish', reason: { kind: 'tool-calls' } })
@@ -261,6 +311,68 @@ describe('mapSdkStream', () => {
       result('success'),
     ])
     assert.deepEqual(chunks.at(-1), { type: 'finish', reason: { kind: 'stop' } })
+  })
+
+  it('reports the init message session id and registered tool list to the hook', async () => {
+    const seen: Array<{ sessionId?: string; tools?: readonly string[] }> = []
+    const source = (async function* () {
+      yield { type: 'system', subtype: 'init', session_id: 'sess-1', tools: ['mcp__dsh__bash'] }
+      yield textStart(0)
+      yield textDelta(0, 'ok')
+      yield blockStop(0)
+      yield messageDelta('end_turn')
+      yield result('success')
+    })()
+    for await (const _chunk of mapSdkStream(source, resolveName, { onInit: init => seen.push(init) })) { /* drain */ }
+    assert.deepEqual(seen, [{ sessionId: 'sess-1', tools: ['mcp__dsh__bash'] }])
+  })
+
+  it('omits the tool list from the hook when the init message carries none', async () => {
+    const seen: Array<{ tools?: readonly string[] }> = []
+    const source = (async function* () {
+      yield { type: 'system', subtype: 'init', session_id: 'sess-1' }
+      yield textStart(0)
+      yield textDelta(0, 'ok')
+      yield blockStop(0)
+      yield messageDelta('end_turn')
+      yield result('success')
+    })()
+    for await (const _chunk of mapSdkStream(source, resolveName, { onInit: init => seen.push(init) })) { /* drain */ }
+    assert.equal(seen.length, 1)
+    assert.equal(seen[0]?.tools, undefined)
+  })
+
+  it('classifies the 400 unapproved-channel rejection as INVALID_CONFIG with status 400', async () => {
+    await assert.rejects(
+      collect([], () => { throw new ExecutionError(['400 unapproved channel'], 'error_during_execution') }),
+      (error: any) => {
+        assert.equal(error.code, 'INVALID_CONFIG')
+        assert.equal(error.failure.status, 400)
+        return true
+      },
+    )
+  })
+
+  it('keeps a max-turns failure as a tool round even under the error_during_execution subtype', async () => {
+    // Real CLI shape: the thrown ExecutioError's subtype is error_during_execution
+    // while the text names the max-turns stop.
+    const chunks = await collect([
+      streamEvent({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'c1', name: 'mcp__dsh__bash', input: {} } }),
+      blockStop(0),
+      messageDelta('tool_use'),
+    ], () => { throw new ExecutionError(['Max turns (1) exceeded'], 'error_during_execution') })
+    assert.deepEqual(chunks.at(-1), { type: 'finish', reason: { kind: 'tool-calls' } })
+  })
+
+  it('a non-max-turns failure after a tool call still throws instead of faking a tool round', async () => {
+    await assert.rejects(
+      collect([
+        streamEvent({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'c1', name: 'mcp__dsh__bash', input: {} } }),
+        blockStop(0),
+        messageDelta('tool_use'),
+      ], () => { throw new ExecutionError(['connection reset'], 'error_during_execution') }),
+      (error: any) => error.code === 'SERVER',
+    )
   })
 
   // The classifier parses provider prose (agent-sdk 0.3.x ships no structured
@@ -285,6 +397,20 @@ describe('mapSdkStream', () => {
       await assert.rejects(
         collect([], () => { throw new ExecutionError(['model glm-99.9 not found; available models: glm-5.3, hy4std'], 'error_during_execution') }),
         (error: any) => error.code === 'UNKNOWN_MODEL',
+      )
+    })
+
+    it('keeps the specific model rule ahead of the generic 400 rule', async () => {
+      await assert.rejects(
+        collect([], () => { throw new ExecutionError(['400 model glm-99.9 not found'], 'error_during_execution') }),
+        (error: any) => error.code === 'UNKNOWN_MODEL',
+      )
+    })
+
+    it('routes a bare HTTP 400 to INVALID_CONFIG as a non-retryable configuration error', async () => {
+      await assert.rejects(
+        collect([], () => { throw new ExecutionError(['HTTP 400: bad request'], 'error_during_execution') }),
+        (error: any) => error.code === 'INVALID_CONFIG' && error.failure.status === 400,
       )
     })
   })
