@@ -24,10 +24,11 @@ All notable changes to this project are recorded here. The format follows
 
 ### Fixed
 
+- The runtime tool tripwire now admits this request's declared DSH tool names (original or sanitized form, case-sensitive) in addition to the `mcp__dsh__*` namespace: the CLI can report a bare `bash` on the assistant-rebuild path, which previously failed the generation with `INVALID_CONFIG`. Undeclared built-ins still fail closed.
 - History serialization escapes marker syntax in model-visible content, so messages cannot forge role or tool boundaries.
 - Tool names that collide after CLI sanitization now fail the request before a CLI run starts.
 - Built-in tool isolation no longer trusts `system:init.tools`: CLI 2.187.0 reports its whole product registry (69 built-ins) there even under `tools: []`, so the list is diagnostic and never aborts a generation.
-- A structured `tool_use` outside the `mcp__dsh__*` namespace now fails the generation with `INVALID_CONFIG`, and the CLI session is closed by the adapter's cleanup path.
+- A structured `tool_use` outside the `mcp__dsh__*` namespace and this request's declared tool names now fails the generation with `INVALID_CONFIG`, and the CLI session is closed by the adapter's cleanup path.
 - Known built-in tools are also passed through `disallowedTools` as defense in depth; no deny rule may match the harness MCP namespace.
 - `verify-sdk --live` resume probing no longer requires the model to echo the marker: it checks any role in the replayed history plus the pending-history boundary and session id.
 - `verify-sdk --live` replaces the init tool-list assertion with a recorded registry count and a structured tripwire probe (a prompt that induces Bash must not produce a non-MCP `tool_use`).

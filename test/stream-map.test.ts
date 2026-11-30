@@ -15,19 +15,27 @@ import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { StreamChunk } from '@deepseek-ai/dsh-llm'
 
 import { mapSdkStream } from '../src/stream-map.ts'
+import type { StreamMapHooks } from '../src/stream-map.ts'
 
 type SdkMessage = any
 
 /** Keep the DSH original for mcp__dsh__-prefixed names, pass everything else through. */
 const resolveName = (name: string) => name.startsWith('mcp__dsh__') ? name.slice('mcp__dsh__'.length) : name
 
-async function collect(source: Iterable<SdkMessage> | AsyncIterable<SdkMessage>, thrower?: () => never): Promise<StreamChunk[]> {
+/** Whether `name` is one of this request's declared DSH tool names. */
+const declares = (...names: string[]): StreamMapHooks => ({ isDeclaredTool: name => names.includes(name) })
+
+async function collect(
+  source: Iterable<SdkMessage> | AsyncIterable<SdkMessage>,
+  thrower?: () => never,
+  hooks?: StreamMapHooks,
+): Promise<StreamChunk[]> {
   const wrapped = (async function* () {
     for await (const message of source) yield message
     if (thrower !== undefined) thrower()
   })()
   const chunks: StreamChunk[] = []
-  for await (const chunk of mapSdkStream(wrapped, resolveName)) chunks.push(chunk)
+  for await (const chunk of mapSdkStream(wrapped, resolveName, hooks)) chunks.push(chunk)
   return chunks
 }
 
@@ -150,10 +158,73 @@ describe('mapSdkStream', () => {
       ]),
       (error: any) => {
         assert.equal(error.code, 'INVALID_CONFIG')
-        assert.match(error.message, /unexpected built-in tool call: Bash/)
+        assert.match(error.message, /unexpected tool call outside the declared set: Bash/)
         return true
       },
     )
+  })
+
+  it('allows a declared DSH tool name reported without the wire prefix', async () => {
+    // Live CLI shape: the assistant-rebuild path has reported the bare DSH
+    // original (`bash`) while the streaming path reported `mcp__dsh__bash`.
+    // A name declared by this request is a legitimate call either way.
+    const chunks = await collect([
+      streamEvent({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'c1', name: 'bash', input: {} } }),
+      streamEvent({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"command":"ls"}' } }),
+      blockStop(0),
+      messageDelta('tool_use'),
+      result('success'),
+    ], undefined, declares('bash'))
+
+    assert.deepEqual(chunks.at(-1), { type: 'finish', reason: { kind: 'tool-calls' } })
+    const end = chunks.find(chunk => chunk.type === 'block-end') as { block: { name: string; arguments: string } }
+    assert.equal(end.block.name, 'bash')
+    assert.equal(end.block.arguments, '{"command":"ls"}')
+  })
+
+  it('still rejects a bare tool name the request did not declare', async () => {
+    await assert.rejects(
+      collect([
+        streamEvent({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'c1', name: 'bash', input: {} } }),
+        blockStop(0),
+        messageDelta('tool_use'),
+        result('success'),
+      ], undefined, declares('read')),
+      (error: any) => error.code === 'INVALID_CONFIG' && /outside the declared set: bash/.test(error.message),
+    )
+  })
+
+  it('keeps the declared-tool check case-sensitive: declared bash does not admit Bash', async () => {
+    await assert.rejects(
+      collect([
+        streamEvent({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'c1', name: 'Bash', input: {} } }),
+        blockStop(0),
+        messageDelta('tool_use'),
+        result('success'),
+      ], undefined, declares('bash')),
+      (error: any) => error.code === 'INVALID_CONFIG' && /outside the declared set: Bash/.test(error.message),
+    )
+  })
+
+  it('admits the wire namespace even when the declared-tool predicate says no', async () => {
+    const chunks = await collect([
+      streamEvent({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'c1', name: 'mcp__dsh__bash', input: {} } }),
+      blockStop(0),
+      messageDelta('tool_use'),
+      result('success'),
+    ], undefined, { isDeclaredTool: () => false })
+    assert.deepEqual(chunks.at(-1), { type: 'finish', reason: { kind: 'tool-calls' } })
+  })
+
+  it('allows a declared bare tool name on the assistant-rebuild path', async () => {
+    const chunks = await collect([
+      assistant([{ type: 'tool_use', id: 'c1', name: 'bash', input: { command: 'ls' } }], 'tool_use'),
+      result('success'),
+    ], undefined, declares('bash'))
+    const end = chunks.find(chunk => chunk.type === 'block-end') as { block: { name: string; arguments: string } }
+    assert.equal(end.block.name, 'bash')
+    assert.equal(end.block.arguments, '{"command":"ls"}')
+    assert.deepEqual(chunks.at(-1), { type: 'finish', reason: { kind: 'tool-calls' } })
   })
 
   it('applies the same tripwire to tool_use blocks rebuilt from assistant messages', async () => {
@@ -164,7 +235,17 @@ describe('mapSdkStream', () => {
         assistant([{ type: 'tool_use', id: 'c1', name: 'Write', input: { file_path: '/tmp/x' } }], 'tool_use'),
         result('success'),
       ]),
-      (error: any) => error.code === 'INVALID_CONFIG' && /unexpected built-in tool call: Write/.test(error.message),
+      (error: any) => error.code === 'INVALID_CONFIG' && /unexpected tool call outside the declared set: Write/.test(error.message),
+    )
+  })
+
+  it('rejects a differently-cased name on the assistant-rebuild path despite a declaration', async () => {
+    await assert.rejects(
+      collect([
+        assistant([{ type: 'tool_use', id: 'c1', name: 'Bash', input: { command: 'ls' } }], 'tool_use'),
+        result('success'),
+      ], undefined, declares('bash')),
+      (error: any) => error.code === 'INVALID_CONFIG' && /outside the declared set: Bash/.test(error.message),
     )
   })
 

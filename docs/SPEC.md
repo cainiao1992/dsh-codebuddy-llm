@@ -178,7 +178,7 @@ DSH 工具 MUST 通过进程内 SDK MCP 服务器暴露（`{ type: 'sdk', name: 
 - 服务器按生成创建、按生成关闭；关闭有 5 秒上限，关闭失败不影响生成结果。
 - 工具 wire 名 MUST 为 `mcp__dsh__<sanitized>`：非 `[a-zA-Z0-9_-]` 字符替换为 `_`，sanitize 后的名字截断到 64 字符，空名回落为 `tool`。
 - 本次请求内 sanitize 后重名 MUST 在启动 CLI 前抛 `INVALID_CONFIG`，不得把一个模型的调用错路由到另一个工具。
-- 执行层守卫 MUST 是运行时 tripwire：任何结构化的 `tool_use`，其工具名不以 `mcp__dsh__` 开头时，本次生成 MUST 以 `INVALID_CONFIG` 失败（`codebuddy: unexpected built-in tool call: <name>`），并且会话 MUST 在 finally 中关闭。流式块与无 `stream_event` 时的 assistant 兜底块使用同一判定。
+- 执行层守卫 MUST 是运行时 tripwire：任何结构化的 `tool_use`，其工具名既不以 `mcp__dsh__` 开头、也不在本次请求声明的 DSH 工具名集合中（原名与其 sanitize 后形式，大小写敏感）时，本次生成 MUST 以 `INVALID_CONFIG` 失败（`codebuddy: unexpected tool call outside the declared set: <name>`），并且会话 MUST 在 finally 中关闭。流式块与无 `stream_event` 时的 assistant 兜底块使用同一判定。声明集合 MUST 由本次 `GenerateOptions.tools` 构造并逐生成传入，不得使用全局或跨请求状态。
 - `system:init.tools` MUST NOT 被当作「已启用清单」：CLI 2.187.0 在 `tools: []` 下仍返回完整产品注册表（69 个内置工具）。该字段只用于记录 `session_id` 与一次性诊断日志，不得阻断生成，也不得要求其缺失时 warn。
 - `disallowedTools` SHOULD 由 `sdk-compat.ts` 统一构造并传入已知内置工具名。它是 CLI 侧拒绝规则，不是隔离证明，且 MUST NOT 包含 `mcp__dsh__` 前缀的名字——CLI 会把匹配的 MCP 工具从模型上下文中过滤掉。
 - 模型在文本里自称执行了命令不构成工具调用；tripwire 只看结构化 `tool_use`。

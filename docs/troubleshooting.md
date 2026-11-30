@@ -60,9 +60,9 @@
 3. 跑 `npm test` 的 stream-map 套件与 `npm run verify-sdk`；错误文本或 subtype 变化会先在这些检查里暴露。
 4. 不要通过调大 `maxTurns` 规避；那会让一次生成包含多轮工具执行，破坏适配器语义。
 
-## 生成报 `unexpected built-in tool call: <name>`（`INVALID_CONFIG`）
+## 生成报 `unexpected tool call outside the declared set: <name>`（`INVALID_CONFIG`）
 
-**原因**：运行时 tripwire 捕获到结构化的 `tool_use`，且工具名不在 `mcp__dsh__*` 命名空间——CLI 在 `tools: []` 下仍然让模型调用了内置工具。注意 init 消息里出现内置工具名本身不是故障：CLI 2.187.0 的 `system:init.tools` 是完整产品注册表（69 项），不代表执行层启用。
+**原因**：运行时 tripwire 捕获到结构化的 `tool_use`，且名字既不在 `mcp__dsh__*` 命名空间，也不是本次请求声明的 DSH 工具名（原名或 sanitize 后形式，大小写敏感）——即 CLI 在 `tools: []` 下仍然让模型调用了内置工具。注意 init 消息里出现内置工具名本身不是故障：CLI 2.187.0 的 `system:init.tools` 是完整产品注册表（69 项），不代表执行层启用。
 
 **动作**：
 

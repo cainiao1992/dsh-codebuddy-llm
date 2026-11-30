@@ -49,7 +49,7 @@
 
 - **私有 `session.transport()`**：账户探测通过会话的私有 transport 发 initialize 控制请求。公开 `Query.accountInfo()` 不可用——`Query` 无公开 `close()`，其 `AccountInfo` 不含 uid/token。SDK 改动该成员会让 `/account` 失效；代码会把失败收敛为账户错误，不影响生成。`verify-sdk --live` 固定该成员。
 - **live 覆盖范围**：2026-11-30 在 internal / CLI 2.187.0 观测了 `tools: []` 的执行层隔离与 init 注册表；text / tools / session / abort 的完整复跑仍在进行，其他区域与公共产品尚未验证。对应人工门槛见 SPEC 的 AC-LIVE-*。
-- **内置工具隔离靠运行时 tripwire**：`system:init.tools` 只是产品注册表，不能证明启用集。隔离由 `tools: []` + `disallowedTools` + 实际出现非 `mcp__dsh__` 结构化 `tool_use` 时的 `INVALID_CONFIG` 保证。残余风险：CLI 若在内部合成或执行内置调用、却不向 SDK 流发出结构化 `tool_use`，tripwire 看不到。
+- **内置工具隔离靠运行时 tripwire**：`system:init.tools` 只是产品注册表，不能证明启用集。隔离由 `tools: []` + `disallowedTools` + 实际出现既非 `mcp__dsh__*` 也不在本次声明工具集中的结构化 `tool_use` 时的 `INVALID_CONFIG` 保证。放行集要含 DSH 原名与 sanitize 形式，因为 CLI 在 assistant 兜底路径上可能省略 MCP 前缀（实测报过裸 `bash`）。残余风险：CLI 若在内部合成或执行内置调用、却不向 SDK 流发出结构化 `tool_use`，tripwire 看不到。
 - **CLI 升级复核**：2.187.0 的注册表数量、`--tools ''` 行为与 `disallowedTools` 匹配规则都未承诺。升级 SDK/CLI 后先跑 `npm run verify-sdk -- --live`：记录 init 注册表数量；确认 tripwire 探针没有结构化内置调用；确认 resume 仍有 pending history、标记在任意 role 回放、`sessionId` 不变。
 - **V2 unstable**：`unstable_v2_*`、`hasPendingHistory()` 与回放语义都可能变化；升级 SDK 必须先跑 `verify-sdk --live`。
 - **CLI 版本未记录**：payload 随 SDK 升级而变，仓库不记录也不断言 CLI 版本；问题报告应附 `resolveCodebuddyPayload()` 的输出与 SDK 版本。

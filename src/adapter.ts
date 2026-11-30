@@ -16,8 +16,9 @@
  * `system:init.tools` either: on CLI 2.187.0 that field is the whole built-in
  * product registry even when no tool is enabled. Init is therefore diagnostic
  * only; the enforced layer is the runtime tripwire in stream-map.ts (an
- * actual structured `tool_use` outside `mcp__dsh__*` fails the generation),
- * with `disallowedTools` added as a CLI-side deny rule (sdk-compat.ts).
+ * actual structured `tool_use` whose name is neither in `mcp__dsh__*` nor in
+ * this generation's declared tool set fails the generation), with
+ * `disallowedTools` added as a CLI-side deny rule (sdk-compat.ts).
  *
  * A resumed V2 session replays its CLI history on the first stream(); that
  * replay is drained and discarded because the harness history is authoritative
@@ -69,6 +70,7 @@ import {
   EFFORT_NAMES,
   MCP_SERVER_NAME,
   PROVIDER,
+  sanitizeToolName,
   wireToolName,
 } from './shared.ts'
 import type { AllEffortId, PluginConfig } from './shared.ts'
@@ -361,8 +363,10 @@ export class CodeBuddyLlmAdapter extends LlmAdapter {
       ? createToolServer(options.tools)
       : undefined
     // Resolve (and validate) tool names BEFORE spawning: a collision must fail
-    // the request, not burn a CLI run first.
-    const resolveToolName = wireNameResolver(options.tools ?? [])
+    // the request, not burn a CLI run first. The same table answers the
+    // tripwire's allowlist — the CLI has reported the bare `bash` instead of
+    // the wire name, so namespace membership alone rejects a legitimate call.
+    const toolNames = toolNameTable(options.tools ?? [])
     try {
       const sdkOptions = this.buildSessionOptions(config, options, toolServer)
       session = run.mode === 'resume' && run.resumeSessionId !== undefined
@@ -394,7 +398,8 @@ export class CodeBuddyLlmAdapter extends LlmAdapter {
       /** The init message's own session id, when the CLI reports one. */
       let initSessionId: string | undefined
       try {
-        for await (const chunk of mapSdkStream(session.stream(), resolveToolName, {
+        for await (const chunk of mapSdkStream(session.stream(), toolNames.resolve, {
+          isDeclaredTool: toolNames.declares,
           onInit: init => {
             initSessionId = init.sessionId
             this.noteInitRegistry(init)
@@ -591,22 +596,42 @@ function reasoningFor(meta?: { efforts: readonly string[]; defaultEffort?: strin
   }
 }
 
-/** mcp__dsh__<wire> → DSH original; unknown names pass through untouched. */
-function wireNameResolver(tools: readonly ToolSchema[]): (name: string) => string {
-  const byWire = new Map<string, string>()
+/** One generation's tool-name vocabulary: resolution plus the tripwire's allowlist. */
+interface ToolNameTable {
+  /** CLI-reported name (wire, DSH original, or bare sanitized) → DSH original. */
+  resolve: (name: string) => string
+  /** Whether a name is one this generation declared. Case-sensitive. */
+  declares: (name: string) => boolean
+}
+
+/**
+ * The three name forms the CLI has been seen to report for one tool: the wire
+ * name (`mcp__dsh__bash`), the DSH original (`bash` — observed on the
+ * assistant-rebuild path), and the bare sanitized form (`my_tool` for
+ * `my.tool`). All three resolve back to the DSH original and all three count
+ * as declared, so the tripwire admits exactly this request's tools while an
+ * undeclared name — the built-in `Bash` included — still fails closed.
+ */
+function toolNameTable(tools: readonly ToolSchema[]): ToolNameTable {
+  const byReported = new Map<string, string>()
   for (const tool of tools) {
-    const wire = wireToolName(tool.name)
-    const existing = byWire.get(wire)
-    if (existing !== undefined && existing !== tool.name) {
-      // A collision would silently map one model call onto another tool.
-      throw new LlmError(
-        `codebuddy adapter: tool names collide after CLI sanitization: "${existing}" vs "${tool.name}"`,
-        'INVALID_CONFIG',
-      )
+    const sanitized = sanitizeToolName(tool.name)
+    for (const reported of [wireToolName(tool.name), sanitized, tool.name]) {
+      const existing = byReported.get(reported)
+      if (existing !== undefined && existing !== tool.name) {
+        // A collision would silently map one model call onto another tool.
+        throw new LlmError(
+          `codebuddy adapter: tool names collide after CLI sanitization: "${existing}" vs "${tool.name}"`,
+          'INVALID_CONFIG',
+        )
+      }
+      byReported.set(reported, tool.name)
     }
-    byWire.set(wire, tool.name)
   }
-  return wire => byWire.get(wire) ?? wire
+  return {
+    resolve: name => byReported.get(name) ?? name,
+    declares: name => byReported.has(name),
+  }
 }
 
 function assertSupported(options: GenerateOptions): void {

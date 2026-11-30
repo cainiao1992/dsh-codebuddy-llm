@@ -12,8 +12,11 @@
  * It also owns the execution-layer isolation tripwire: the CLI's `tools: []`
  * is a request, and its `system:init.tools` is a registry rather than the
  * enabled set (measured on CLI 2.187.0), so the only authoritative signal is
- * an actual structured `tool_use` block. A block naming anything outside this
- * adapter's MCP namespace fails the generation closed.
+ * an actual structured `tool_use` block. A block is legitimate only under this
+ * adapter's MCP namespace or under a DSH tool name declared by THIS request;
+ * anything else fails the generation closed. The CLI does not always keep the
+ * `mcp__dsh__` prefix on the assistant-rebuild path — live runs have reported
+ * the bare DSH original `bash` — so namespace membership alone is too strict.
  *
  * @module dsh-codebuddy-llm/stream-map
  */
@@ -58,18 +61,24 @@ export interface SdkInitInfo {
 export interface StreamMapHooks {
   /** The CLI's `system:init` message: session id plus registry diagnostics. */
   onInit?: (init: SdkInitInfo) => void
+  /**
+   * Whether this generation declared a DSH tool under exactly this name
+   * (case-sensitive). The adapter builds it from `GenerateOptions.tools`.
+   */
+  isDeclaredTool?: (name: string) => boolean
 }
 
 /**
- * The execution-layer tripwire: a structured `tool_use` for a name outside
- * this adapter's MCP namespace means a built-in tool was actually invoked,
- * regardless of what `tools: []` asked for. It throws at the first such
- * block, before any part of the call is emitted.
+ * The execution-layer tripwire: a structured `tool_use` for a name that is
+ * neither in this adapter's MCP namespace nor declared by this request means
+ * a built-in tool was actually invoked, regardless of what `tools: []` asked
+ * for. It throws at the first such block, before any part of the call is
+ * emitted. Names are case-sensitive, so a declared `bash` never admits the
+ * built-in `Bash`.
  */
-function assertWiredTool(name: string): void {
-  if (!name.startsWith(WIRE_PREFIX)) {
-    throw new LlmError(`codebuddy: unexpected built-in tool call: ${name}`, 'INVALID_CONFIG')
-  }
+function assertWiredTool(name: string, isDeclaredTool?: (name: string) => boolean): void {
+  if (name.startsWith(WIRE_PREFIX) || isDeclaredTool?.(name) === true) return
+  throw new LlmError(`codebuddy: unexpected tool call outside the declared set: ${name}`, 'INVALID_CONFIG')
 }
 
 interface BlockState {
@@ -93,12 +102,14 @@ const MAX_TURNS_TEXT = /max\s*turns?.{0,8}exceeded/i
  * end of a tool round and finishes with `tool-calls` instead.
  * @param source - the SDK query iterator; released (`return()`) on every exit.
  * @param resolveToolName - unwraps CLI tool names to their DSH originals.
+ * @param hooks - init observations and the declared-tool predicate the tripwire uses.
  */
 export async function* mapSdkStream(
   source: SdkSource,
   resolveToolName: ToolNameResolver,
   hooks?: StreamMapHooks,
 ): AsyncGenerator<StreamChunk> {
+  const isDeclaredTool = hooks?.isDeclaredTool
   /** SDK content-block index → block state (the harness index lives in the state). */
   const blocks = new Map<number, BlockState>()
   let nextIndex = 0
@@ -192,7 +203,7 @@ export async function* mapSdkStream(
           blockEmitted = true
           if (type === 'thinking') blocks.set(sdkIndex, { kind: 'reasoning', index, text: '' })
           else if (type === 'tool_use') {
-            assertWiredTool(block.name as string)
+            assertWiredTool(block.name as string, isDeclaredTool)
             sawToolUse = true
             blocks.set(sdkIndex, { kind: 'tool-call', index, id: block.id as string, name: block.name as string, text: '' })
           } else blocks.set(sdkIndex, { kind: 'text', index, text: '' })
@@ -340,7 +351,7 @@ export async function* mapSdkStream(
         } else if (block.type === 'tool_use') {
           // Same tripwire as the streaming path: a complete assistant message
           // carries structured tool_use blocks too.
-          assertWiredTool(block.name as string)
+          assertWiredTool(block.name as string, isDeclaredTool)
           blockEmitted = true
           const name = resolveToolName(block.name as string)
           const args = JSON.stringify(block.input ?? {})

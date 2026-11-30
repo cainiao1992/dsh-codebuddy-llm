@@ -364,6 +364,78 @@ describe('CodeBuddyLlmAdapter (scripted V2 sessions)', () => {
     assert.equal(finish.replayState, undefined, 'tool rounds publish no state')
   })
 
+  it('accepts a declared tool reported without the mcp__dsh__ prefix', async () => {
+    // Live failure shape: the CLI rebuilt the block from the assistant message
+    // and named it `bash`, the DSH original, so the namespace-only tripwire
+    // rejected a legitimate call. The declared set must admit it.
+    const session = fakeSession({
+      sessionId: 'sess-bare',
+      answer: [
+        init('sess-bare', ['mcp__dsh__bash']),
+        { type: 'stream_event', event: { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'c1', name: 'bash', input: {} } } },
+        { type: 'stream_event', event: { type: 'content_block_stop', index: 0 } },
+        { type: 'stream_event', event: { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { input_tokens: 5, output_tokens: 1 } } },
+      ],
+      failAfter: 4,
+      failWith: new ExecutionError(['Max turns (1) exceeded'], 'error_during_execution'),
+    })
+    const adapter = adapterWith(fakeSource([session]))
+
+    const chunks = await collect(adapter, {
+      provider: 'codebuddy', model: 'm',
+      messages: [user('ls')],
+      tools: [{ name: 'bash', description: 'd', parameters: { type: 'object' } }],
+    })
+    assert.equal((chunks.at(-1) as { reason: { kind: string } }).reason.kind, 'tool-calls')
+    const end = chunks.find(chunk => chunk.type === 'block-end') as { block: { name: string } }
+    assert.equal(end.block.name, 'bash')
+  })
+
+  it('resolves a bare sanitized tool name back to the DSH original', async () => {
+    // The third name form: dropping the wire prefix from `mcp__dsh__fs_read`
+    // yields `fs_read`, which must map back to the declared `fs.read`.
+    const session = fakeSession({
+      sessionId: 'sess-sanitized',
+      answer: [
+        init('sess-sanitized', ['mcp__dsh__fs_read']),
+        { type: 'stream_event', event: { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'c1', name: 'fs_read', input: {} } } },
+        { type: 'stream_event', event: { type: 'content_block_stop', index: 0 } },
+        { type: 'stream_event', event: { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { input_tokens: 5, output_tokens: 1 } } },
+      ],
+      failAfter: 4,
+      failWith: new ExecutionError(['Max turns (1) exceeded'], 'error_during_execution'),
+    })
+    const adapter = adapterWith(fakeSource([session]))
+    const chunks = await collect(adapter, {
+      provider: 'codebuddy', model: 'm',
+      messages: [user('read')],
+      tools: [{ name: 'fs.read', description: 'd', parameters: { type: 'object' } }],
+    })
+    const end = chunks.find(chunk => chunk.type === 'block-end') as { block: { name: string } }
+    assert.equal(end.block.name, 'fs.read')
+    assert.equal((chunks.at(-1) as { reason: { kind: string } }).reason.kind, 'tool-calls')
+  })
+
+  it('rejects a bare built-in tool name even when lowercase tools are declared', async () => {
+    const session = fakeSession({
+      sessionId: 'sess-builtin',
+      answer: [
+        init('sess-builtin', ['Bash']),
+        { type: 'stream_event', event: { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'c1', name: 'Bash', input: {} } } },
+      ],
+    })
+    const adapter = adapterWith(fakeSource([session]))
+    await assert.rejects(
+      collect(adapter, {
+        provider: 'codebuddy', model: 'm',
+        messages: [user('x')],
+        tools: [{ name: 'bash', description: 'd', parameters: { type: 'object' } }],
+      }),
+      (error: any) => error.code === 'INVALID_CONFIG' && /outside the declared set: Bash/.test(error.message),
+    )
+    assert.ok(session.calls.includes('close'), 'the CLI session must not outlive the failed generation')
+  })
+
   it('treats init.tools as the product registry, not the enabled set', async () => {
     // Live CLI 2.187.0 observation: with tools: [], init.tools still lists all
     // 69 built-in product tools while the execution layer has none enabled.
@@ -388,7 +460,7 @@ describe('CodeBuddyLlmAdapter (scripted V2 sessions)', () => {
     const adapter = adapterWith(source)
     await assert.rejects(
       collect(adapter, { provider: 'codebuddy', model: 'm', messages: [user('x')], tools: [] }),
-      (error: any) => error.code === 'INVALID_CONFIG' && /unexpected built-in tool call: Bash/.test(error.message),
+      (error: any) => error.code === 'INVALID_CONFIG' && /unexpected tool call outside the declared set: Bash/.test(error.message),
     )
     assert.ok(session.calls.includes('close'), 'the CLI session must not outlive the failed generation')
   })
