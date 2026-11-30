@@ -119,7 +119,8 @@ export function createCatalogLoader(deps: CatalogDeps): CatalogLoader {
    */
   function badgeOf(credits: string | undefined): LlmModelBadge | undefined {
     if (credits === undefined) return undefined
-    const match = /^x(\d+(?:\.\d+)?)\s*credits?$/i.exec(credits.trim())
+    // Some rosters omit the "credits" suffix entirely (kimi-k3-2 => "x1.62").
+    const match = /^x(\d+(?:\.\d+)?)(?:\s*credits?)?$/i.exec(credits.trim())
     if (match === null) return undefined
     if (Number(match[1]) === 0) return { text: { en: 'Free', zh: '免费' }, tone: 'success' }
     return { text: `×${match[1]}`, tone: 'neutral' }

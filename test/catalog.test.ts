@@ -126,6 +126,8 @@ describe('createCatalogLoader', () => {
         model('free', { credits: 'x0.00 credits' }),
         model('odd', { credits: 'mystery' }),
         model('plain'),
+        // The CLI omits the "credits" suffix on some rosters (kimi-k3-2).
+        model('suffixless', { credits: 'x1.62' }),
       ],
       readRows: async () => [],
     })
@@ -133,6 +135,7 @@ describe('createCatalogLoader', () => {
     const byId = new Map(catalog.models.map(entry => [entry.id, entry]))
     assert.deepEqual(byId.get('paid')?.badge, { text: '×0.29', tone: 'neutral' })
     assert.deepEqual(byId.get('free')?.badge, { text: { en: 'Free', zh: '免费' }, tone: 'success' })
+    assert.deepEqual(byId.get('suffixless')?.badge, { text: '×1.62', tone: 'neutral' }, 'the credits suffix is optional')
     assert.equal(byId.get('odd')?.badge, undefined, 'an unparseable credit string carries no badge')
     assert.equal(byId.get('plain')?.badge, undefined)
   })
