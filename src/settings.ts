@@ -23,8 +23,8 @@
 import { spawn } from 'node:child_process'
 
 import { untilAborted } from './async.ts'
-import { readBalance } from './billing.ts'
-import type { BalanceProjection } from './billing.ts'
+import { readBalance, readExpiringCredits } from './billing.ts'
+import type { BalanceProjection, ExpiringProjection } from './billing.ts'
 import { describeCodebuddyPayload, resolveCodebuddyPayload } from './cli-payload.ts'
 import { childEnv, validatePluginConfig } from './config.ts'
 import { authenticate, authenticationErrorType, isAuthenticationError, logout, probeAccount } from './sdk-compat.ts'
@@ -147,7 +147,7 @@ function openBrowser(url: string): void {
 
 /** The signed-in account as the page renders it. */
 export type AccountInfo =
-  | { ok: true; nickname?: string; userName?: string; type?: string; balance: BalanceProjection }
+  | { ok: true; nickname?: string; userName?: string; type?: string; balance: BalanceProjection; expiringCredits: ExpiringProjection }
   | { ok: false; reason?: 'not-signed-in' | 'rate-limited'; error: string }
 
 /**
@@ -184,11 +184,15 @@ async function readAccount(env: Record<string, string>): Promise<AccountInfo> {
       ...(nickname === undefined ? {} : { nickname }),
       ...(userName === undefined ? {} : { userName }),
       ...(read('type') === undefined ? {} : { type: read('type') }),
-      // The credits balance lives on the official billing endpoint, not in the
-      // SDK; readBalance fails soft, so a balance problem never hides the account.
-      balance: uid !== undefined && token !== undefined
-        ? await readBalance({ token, uid })
-        : { ok: false, reason: 'unavailable', error: 'the handshake carried no billing credentials' },
+      // The credits balance and the 72h expiring window live on the official
+      // billing endpoint, not in the SDK; both reads fail soft, so either
+      // problem never hides the account.
+      ...(uid !== undefined && token !== undefined
+        ? await Promise.all([readBalance({ token, uid }), readExpiringCredits({ token, uid })]).then(([balance, expiringCredits]) => ({ balance, expiringCredits }))
+        : {
+            balance: { ok: false, reason: 'unavailable', error: 'the handshake carried no billing credentials' } as BalanceProjection,
+            expiringCredits: { ok: false, reason: 'unavailable', error: 'the handshake carried no billing credentials' } as ExpiringProjection,
+          }),
     }
   } catch (error) {
     // Common cases get a reason the page can localize; the raw text stays for

@@ -31,6 +31,11 @@ export type BalanceProjection =
   | { ok: true; total: number; remaining: number; used: number; unit: string }
   | { ok: false; reason: 'auth-required' | 'unavailable'; error: string }
 
+/** The expiring-credits read: a normal zero means no grant expires in the window. */
+export type ExpiringProjection =
+  | { ok: true; remaining: number; windowHours: number }
+  | { ok: false; reason: 'auth-required' | 'unavailable'; error: string }
+
 function object(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
     ? value as Record<string, unknown>
@@ -103,6 +108,7 @@ export async function readBalance(
   credentials: { token?: unknown; uid?: unknown },
   signal?: AbortSignal,
   fetcher: typeof globalThis.fetch = globalThis.fetch,
+  hours: number = 24 * 365 * 100,
 ): Promise<BalanceProjection> {
   const authFailure = (message: string): BalanceProjection => ({ ok: false, reason: 'auth-required', error: message })
   const unavailable = (message: string): BalanceProjection => ({ ok: false, reason: 'unavailable', error: message })
@@ -133,7 +139,7 @@ export async function readBalance(
 
   try {
     const now = new Date()
-    const end = new Date(now.getFullYear() + 100, now.getMonth(), now.getDate())
+    const end = new Date(now.getTime() + hours * 3_600_000)
     let total = 0
     let remaining = 0
     let count = 0
@@ -197,7 +203,14 @@ export async function readBalance(
       }
 
       if (rows.length === 0) {
-        if (count === 0) return unavailable('未返回个人积分资源；不能据此推断零余额')
+        if (count === 0) {
+          // A full-window read finding nothing means the account exposes no
+          // grants at all (cannot infer zero); a narrow window legitimately
+          // finding nothing is the normal "nothing expires soon".
+          return unavailable(hours >= 8760
+            ? '未返回个人积分资源；不能据此推断零余额'
+            : '窗口内没有即将到期的积分包')
+        }
         if (expectedCount !== undefined && count !== expectedCount) {
           return unavailable('分页提前结束，无法确认完整积分')
         }
@@ -221,4 +234,23 @@ export async function readBalance(
     clearTimeout(timer)
     signal?.removeEventListener('abort', onSignalAbort)
   }
+}
+
+/**
+ * Credits in grants that expire within the next 72 hours.
+ *
+ * The same paginated query as the balance read with the package-end window
+ * narrowed to now + 72h — the CLI's own UI shows the same figure. An empty
+ * window is a normal success (0), not an error. Never rejects.
+ */
+export async function readExpiringCredits(
+  credentials: { token?: unknown; uid?: unknown },
+  signal?: AbortSignal,
+  fetcher: typeof globalThis.fetch = globalThis.fetch,
+): Promise<ExpiringProjection> {
+  const result = await readBalance(credentials, signal, fetcher, 72)
+  if (result.ok) return { ok: true, remaining: result.remaining, windowHours: 72 }
+  return result.error === '窗口内没有即将到期的积分包'
+    ? { ok: true, remaining: 0, windowHours: 72 }
+    : { ok: false, reason: result.reason, error: result.error }
 }

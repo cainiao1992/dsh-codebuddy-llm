@@ -502,6 +502,16 @@ window.__ModuleLoader__.load({
                     : h(Row, { label: zh ? '积分余额' : 'Credit balance' },
                         h('div', { style: S.hint },
                           zh ? `余额暂不可用：${account.balance?.error ?? ''}` : `Balance unavailable: ${account.balance?.error ?? ''}`)),
+                  // The 72h window mirrors the CLI's own display; only a
+                  // successful read renders, a failure stays silent rather
+                  // than showing a scary line for a cosmetic number.
+                  ...(account.expiringCredits?.ok === true
+                    ? [
+                        h('div', { style: S.divider }),
+                        h(Row, { label: zh ? '72 小时内到期' : 'Expiring in 72h' },
+                          h('div', { style: S.label }, `${Math.floor(account.expiringCredits.remaining)}${zh ? ' 积分' : ' credits'}`)),
+                      ]
+                    : []),
                 ),
         ),
 
