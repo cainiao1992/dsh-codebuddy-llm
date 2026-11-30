@@ -625,7 +625,7 @@ describe('CodeBuddyLlmAdapter (scripted V2 sessions)', () => {
 
   it('resolves each model with the window the CLI reports, and none for an unknown id', async () => {
     const rawCatalog = async () => [
-      { id: 'wide', name: 'Wide', maxInputTokens: 1_000_000 },
+      { id: 'wide', name: 'Wide', maxInputTokens: 1_000_000, maxOutputTokens: 131_072 },
       { id: 'narrow', name: 'Narrow', maxInputTokens: 128_000 },
       { id: 'high-only', name: 'High', reasoning: { supportedEfforts: ['high'], defaultEffort: 'high', canDisableThinking: false } },
       { id: 'full', name: 'Full', reasoning: { supportedEfforts: ['low', 'high', 'max'], defaultEffort: 'max', canDisableThinking: true } },
@@ -633,7 +633,9 @@ describe('CodeBuddyLlmAdapter (scripted V2 sessions)', () => {
     ]
     const adapter = adapterWith(fakeSource([]), catalogDeps(rawCatalog))
 
-    assert.equal((await adapter.resolveModel('codebuddy', 'wide')).context?.contextWindow, 1_000_000)
+    const wide = await adapter.resolveModel('codebuddy', 'wide')
+    assert.equal(wide.context?.contextWindow, 1_000_000)
+    assert.equal(wide.defaultMaxTokens, 131_072, 'the model owns its output ceiling and declares it')
     assert.equal((await adapter.resolveModel('codebuddy', 'narrow')).context?.contextWindow, 128_000)
     // A model the catalogue does not size stays UNDECLARED instead of inheriting
     // another model's budget: a wrong window silently truncates.

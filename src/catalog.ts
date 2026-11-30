@@ -44,6 +44,7 @@ export type RawCatalogModel = {
   /** The CLI's own default model flag. */
   isDefault?: boolean
   maxInputTokens?: number
+  maxOutputTokens?: number
   disabled?: boolean
   reasoning?: { supportedEfforts?: readonly string[]; defaultEffort?: string; canDisableThinking?: boolean }
 }
@@ -64,6 +65,8 @@ export type CatalogReasoning = { efforts: readonly string[]; defaultEffort?: str
 export interface Catalog {
   models: LlmModelInfo[]
   windows: ReadonlyMap<string, number>
+  /** Per-model output ceiling, the honest source for `defaultMaxTokens`. */
+  outputs: ReadonlyMap<string, number>
   reasoning: ReadonlyMap<string, CatalogReasoning>
   fetchedAt: number
 }
@@ -196,12 +199,15 @@ export function createCatalogLoader(deps: CatalogDeps): CatalogLoader {
   async function probe(signal: AbortSignal): Promise<Catalog> {
     const { raw, error } = await readRawSafely(signal)
     const windows = new Map<string, number>()
+    const outputs = new Map<string, number>()
     const reasoning = new Map<string, CatalogReasoning>()
     for (const model of raw) {
       const id = model.id
       if (id === undefined || id === '') continue
       const window = model.maxInputTokens
       if (window !== undefined && Number.isInteger(window) && window > 0) windows.set(id, window)
+      const output = model.maxOutputTokens
+      if (output !== undefined && Number.isInteger(output) && output > 0) outputs.set(id, output)
       const efforts = Array.isArray(model.reasoning?.supportedEfforts) ? [...model.reasoning.supportedEfforts] : []
       if (efforts.length === 0 && model.reasoning === undefined) continue
       reasoning.set(id, {
@@ -224,7 +230,7 @@ export function createCatalogLoader(deps: CatalogDeps): CatalogLoader {
         { cause: error instanceof Error ? error : undefined },
       )
     }
-    return { models, windows, reasoning, fetchedAt: now() }
+    return { models, windows, outputs, reasoning, fetchedAt: now() }
   }
 
   function begin(signal?: AbortSignal): Promise<Catalog> {

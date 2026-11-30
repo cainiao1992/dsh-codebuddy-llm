@@ -98,7 +98,7 @@ describe('createCatalogLoader', () => {
     let rowProbes = 0
     const loader = createCatalogLoader({
       readRaw: async () => [
-        model('wide', { maxInputTokens: 1_000_000, description: 'wide one' }),
+        model('wide', { maxInputTokens: 1_000_000, maxOutputTokens: 131_072, description: 'wide one' }),
         model('reasoning', { reasoning: { supportedEfforts: ['low', 'high'], defaultEffort: 'high', canDisableThinking: true } }),
         model('disabled-model', { disabled: true }),
         { id: '' },
@@ -111,6 +111,7 @@ describe('createCatalogLoader', () => {
     assert.equal(catalog.models[0]?.description, 'wide one · 上下文 1000K')
     assert.equal(catalog.models[0]?.provider, 'codebuddy')
     assert.equal(catalog.windows.get('wide'), 1_000_000)
+    assert.equal(catalog.outputs.get('wide'), 131_072, 'the output ceiling travels with the model')
     assert.deepEqual(catalog.reasoning.get('reasoning'), {
       efforts: ['low', 'high'],
       defaultEffort: 'high',

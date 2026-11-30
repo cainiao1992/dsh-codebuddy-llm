@@ -262,13 +262,18 @@ export class CodeBuddyLlmAdapter extends LlmAdapter {
    * An unknown window stays undeclared rather than inheriting a guess.
    */
   override async resolveModel(_provider: string, model: string, signal?: AbortSignal): Promise<LlmResolvedModelInfo> {
-    const { windows, reasoning } = await this.catalog.load(signal)
+    const { windows, outputs, reasoning } = await this.catalog.load(signal)
     const contextWindow = windows.get(model)
+    const output = outputs.get(model)
     return {
       provider: PROVIDER,
       id: model,
       name: model,
       ...(contextWindow === undefined ? {} : { context: { contextWindow } }),
+      // Declaring the model's own ceiling keeps the harness from inventing a
+      // maxTokens hint of its own — the omission behind the old
+      // "unsupported request option(s): maxTokens" surprises.
+      ...(output === undefined ? {} : { defaultMaxTokens: output }),
       reasoning: reasoningFor(reasoning.get(model)),
     }
   }
