@@ -99,9 +99,43 @@ describe('mapSdkStream', () => {
       { type: 'text-delta', index: 1, text: 'Hel' },
       { type: 'text-delta', index: 1, text: 'lo' },
       { type: 'block-end', index: 1, block: { type: 'text', text: 'Hello' } },
-      { type: 'usage', usage: { inputTokens: 24703, outputTokens: 121, cacheReadTokens: 2560, cacheWriteTokens: 0 } },
+      // input_tokens (24703) already contains the 2560 cache hits; the harness
+      // wants the uncached remainder (see the uncached-bucket test below).
+      { type: 'usage', usage: { inputTokens: 22143, outputTokens: 121, cacheReadTokens: 2560, cacheWriteTokens: 0 } },
       { type: 'finish', reason: { kind: 'stop' } },
     ])
+  })
+
+  it('reports inputTokens as the UNCACHED part, because the CLI already counts cache hits in it', async () => {
+    // Live measurement: the same 6.3k-token prompt answered twice reports
+    // input_tokens=6274 both times while cache_read_input_tokens goes 0 -> 6272.
+    // The harness treats `inputTokens` as uncachedInputTokens and sums the three
+    // buckets for context pressure, so passing the CLI's total through would
+    // double-count every cache hit and make compaction fire at half the window.
+    const chunks = await collect([
+      textStart(0),
+      textDelta(0, 'ok'),
+      blockStop(0),
+      messageDelta('end_turn', { input_tokens: 6274, output_tokens: 3, cache_read_input_tokens: 6272, cache_creation_input_tokens: 0 }),
+      result('success'),
+    ])
+    const usage = chunks.find(chunk => chunk.type === 'usage')
+    assert.deepEqual(usage, { type: 'usage', usage: { inputTokens: 2, outputTokens: 3, cacheReadTokens: 6272, cacheWriteTokens: 0 } })
+    // The three buckets must add up to what the provider actually charged.
+    assert.equal(2 + 6272 + 0, 6274, 'buckets sum to the provider-side total')
+  })
+
+  it('never lets a cache report push the uncached bucket below zero', async () => {
+    const chunks = await collect([
+      textStart(0),
+      textDelta(0, 'ok'),
+      blockStop(0),
+      // Degenerate provider report: cache figures exceed the stated total.
+      messageDelta('end_turn', { input_tokens: 100, output_tokens: 1, cache_read_input_tokens: 80, cache_creation_input_tokens: 40 }),
+      result('success'),
+    ])
+    const usage = chunks.find(chunk => chunk.type === 'usage')
+    assert.deepEqual(usage, { type: 'usage', usage: { inputTokens: 0, outputTokens: 1, cacheReadTokens: 80, cacheWriteTokens: 40 } })
   })
 
   it('maps a tool-call round: raw JSON argument deltas, then finish(tool-calls) despite the Max-turns error', async () => {

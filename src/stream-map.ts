@@ -363,19 +363,35 @@ export async function* mapSdkStream(
   }
 }
 
-/** Anthropic usage → harness TokenUsage; cache fields only when reported. */
+/**
+ * Provider usage → harness TokenUsage.
+ *
+ * The harness reads `inputTokens` as the UNCACHED input bucket and derives
+ * context pressure by summing all three buckets (`dsh-token-meter`:
+ * `inputTokens + cacheReadTokens + cacheWriteTokens`). The CLI reports the
+ * opposite shape: its `input_tokens` is the whole input side, cache hits
+ * included — the same 6.3k-token prompt answered twice reports
+ * `input_tokens=6274` both times while `cache_read_input_tokens` goes
+ * 0 → 6272. Passing that total through makes every cache hit count twice and
+ * halves the effective compaction threshold, so the cached part is subtracted
+ * back out here. Clamped at zero: a degenerate report must not produce a
+ * negative bucket, which the harness schema rejects.
+ */
 function mapUsage(usage: Record<string, unknown>) {
+  const totalInput = typeof usage.input_tokens === 'number' ? usage.input_tokens : 0
+  const cacheRead = typeof usage.cache_read_input_tokens === 'number' ? usage.cache_read_input_tokens : 0
+  const cacheWrite = typeof usage.cache_creation_input_tokens === 'number' ? usage.cache_creation_input_tokens : 0
   const mapped: {
     inputTokens: number
     outputTokens: number
     cacheReadTokens?: number
     cacheWriteTokens?: number
   } = {
-    inputTokens: typeof usage.input_tokens === 'number' ? usage.input_tokens : 0,
+    inputTokens: Math.max(0, totalInput - cacheRead - cacheWrite),
     outputTokens: typeof usage.output_tokens === 'number' ? usage.output_tokens : 0,
   }
-  if (typeof usage.cache_read_input_tokens === 'number') mapped.cacheReadTokens = usage.cache_read_input_tokens
-  if (typeof usage.cache_creation_input_tokens === 'number') mapped.cacheWriteTokens = usage.cache_creation_input_tokens
+  if (typeof usage.cache_read_input_tokens === 'number') mapped.cacheReadTokens = cacheRead
+  if (typeof usage.cache_creation_input_tokens === 'number') mapped.cacheWriteTokens = cacheWrite
   return mapped
 }
 
